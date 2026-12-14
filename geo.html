@@ -10668,7 +10668,7 @@
           "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js",
         ],
         // ?globed-server=name gives a group (or a test) a server of its own.
-        SERVER_ID = "gdwebport-globed-v2-server" + (/^[\w-]{1,32}$/.test(new URLSearchParams(location.search).get("globed-server") || "") ? "-" + new URLSearchParams(location.search).get("globed-server") : ""),
+        SERVER_ID = "aligd-globed-v2-server" + (/^[\w-]{1,32}$/.test(new URLSearchParams(location.search).get("globed-server") || "") ? "-" + new URLSearchParams(location.search).get("globed-server") : ""),
         PROTOCOL = 2,
         CONNECT_TIMEOUT = 10000,
         PING_INTERVAL = 2000,
@@ -10873,6 +10873,10 @@
           const result = await tryConnect(current);
           if (result === "ok" || !current()) return;
           if (result === "absent" && (await tryBecomeServer(current))) return;
+          // The host exists but can't be reached (its browser is gone or a
+          // network blocks direct connections): say so instead of a bare
+          // "Connecting...".
+          if (result === "timeout" && attempt >= 1) setState("connecting", "Can't reach the room host, still trying (" + (attempt + 1) + ")");
           await sleep(400 + Math.random() * (attempt ? 2000 : 800));
         }
       }
