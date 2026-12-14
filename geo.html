@@ -10869,7 +10869,7 @@
         const generation = ++joinGeneration,
           current = () => wantConnected && generation === joinGeneration && !!peer && !peer.destroyed;
         for (let attempt = 0; current(); attempt++) {
-          setState("connecting", attempt ? "Reconnecting..." : "Connecting...");
+          if (attempt < 2) setState("connecting", attempt ? "Reconnecting..." : "Connecting...");
           const result = await tryConnect(current);
           if (result === "ok" || !current()) return;
           if (result === "absent" && (await tryBecomeServer(current))) return;
