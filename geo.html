@@ -5626,10 +5626,10 @@
     })();
     // QOLMod Web: a remake of the QOLMod mod menu's layout (categories on
     // the left, a grid of toggles on the right, Tab to open, a floating
-    // button on touch screens). Written from scratch for the web port: no
+    // button on touch screens; Shift+Tab here, as Tab stays Eclipse's). Written from scratch for the web port: no
     // QOLMod code or art is used (its license doesn't allow that). The hacks
     // themselves are the Eclipse port's, so each switch here changes the
-    // same setting as the matching Eclipse switch. Shift+Tab opens Eclipse.
+    // same setting as the matching Eclipse switch.
     (function () {
       const loader = window.GDModLoader;
       if (!loader) return;
@@ -5651,10 +5651,10 @@
         developer: "web port",
         version: "web-1.0",
         description:
-          "A web remake of the QOLMod menu: categories on the left, toggles on the right. Press Tab to open it (Shift+Tab opens Eclipse instead). The hacks are shared with the Eclipse Menu, so Eclipse has to stay on.",
+          "A web remake of the QOLMod menu: categories on the left, toggles on the right. Press Shift+Tab to open it (Tab still opens Eclipse). The hacks are shared with the Eclipse Menu, so Eclipse has to stay on.",
         enabledByDefault: true,
         settings: [
-          { id: "key", type: "key", name: "Menu key", description: "Opens and closes the menu.", default: "Tab" },
+          { id: "key", type: "key", name: "Menu key (with Shift)", description: "Shift + this key opens and closes the menu.", default: "Tab" },
           { id: "ball", type: "bool", name: "Always show the floating button", description: "The round button that opens the menu. Shown on touch screens anyway.", default: false },
         ],
       });
@@ -5915,7 +5915,7 @@
           ids = store.favs.slice();
           if (!ids.length) grid.append(note("Press the star on any option to put it here."));
         } else if (current === "config") {
-          grid.append(note("Menu key: " + (mod.settings.key || "Tab") + ". Shift+Tab opens the Eclipse Menu. Change the key in the mods list (QOLMod > settings)."));
+          grid.append(note("Menu key: Shift+" + (mod.settings.key || "Tab") + ". Tab opens the Eclipse Menu. Change the key in the mods list (QOLMod > settings)."));
           const row = el("div", "qol-cell");
           const check = el("div", "qol-check" + (mod.settings.ball ? " on" : ""));
           check.onclick = () => {
@@ -6078,8 +6078,8 @@
         } catch (ballError) {}
       });
 
-      // Added before Eclipse's own key handler, so Tab reaches QOLMod first
-      // and Shift+Tab is left for Eclipse.
+      // Added before Eclipse's own key handler, so Shift+Tab reaches QOLMod
+      // first; plain Tab is left for Eclipse.
       window.addEventListener(
         "keydown",
         (event) => {
@@ -6092,7 +6092,7 @@
             close();
             return;
           }
-          if (event.code === (mod.settings.key || "Tab") && !event.shiftKey && window.__gdInputReady) {
+          if (event.code === (mod.settings.key || "Tab") && event.shiftKey && window.__gdInputReady) {
             event.preventDefault();
             event.stopImmediatePropagation();
             isOpen ? close() : open();
