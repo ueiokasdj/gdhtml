@@ -16164,9 +16164,18 @@
     (function () {
       const Geode = window.Geode;
       if (!Geode) return;
+      // Mods that change how the game plays or looks start turned off: turn
+      // them on in the Geode mods list if you want them.
+      const OFF_BY_DEFAULT = ["kittenchilly.randomize_icon_on_death", "beat.death_message"];
+      try {
+        if (!localStorage.getItem("gd-off-by-default-v1")) {
+          for (const offId of OFF_BY_DEFAULT) localStorage.removeItem("gd-mod:" + offId);
+          localStorage.setItem("gd-off-by-default-v1", "1");
+        }
+      } catch (storageError) {}
       Geode.port = function (id, options, setup) {
         const data = Geode.modData[id] || { json: { id } };
-        return Geode.defineMod(data.json, { about: data.about, changelog: data.changelog, logo: "logo-" + id, ...options }, setup);
+        return Geode.defineMod(data.json, { about: data.about, changelog: data.changelog, logo: "logo-" + id, enabledByDefault: !OFF_BY_DEFAULT.includes(id), ...options }, setup);
       };
     })();
     // Geode Web: Geode's UI helpers on top of the cocos UI kit
