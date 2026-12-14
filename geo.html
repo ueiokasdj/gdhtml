@@ -5624,6 +5624,486 @@
         }
       });
     })();
+    // QOLMod Web: a remake of the QOLMod mod menu's layout (categories on
+    // the left, a grid of toggles on the right, Tab to open, a floating
+    // button on touch screens). Written from scratch for the web port: no
+    // QOLMod code or art is used (its license doesn't allow that). The hacks
+    // themselves are the Eclipse port's, so each switch here changes the
+    // same setting as the matching Eclipse switch. Shift+Tab opens Eclipse.
+    (function () {
+      const loader = window.GDModLoader;
+      if (!loader) return;
+      const KEY_STORE = "gd-qolweb";
+      let store = {};
+      try {
+        store = JSON.parse(localStorage.getItem(KEY_STORE) || "{}") || {};
+      } catch (storeError) {}
+      const saveStore = () => {
+        try {
+          localStorage.setItem(KEY_STORE, JSON.stringify(store));
+        } catch (storeError) {}
+      };
+      store.favs = store.favs || [];
+
+      const mod = loader.registerMod({
+        id: "thesillydoggo.qolmod",
+        name: "QOLMod",
+        developer: "web port",
+        version: "web-1.0",
+        description:
+          "A web remake of the QOLMod menu: categories on the left, toggles on the right. Press Tab to open it (Shift+Tab opens Eclipse instead). The hacks are shared with the Eclipse Menu, so Eclipse has to stay on.",
+        enabledByDefault: true,
+        settings: [
+          { id: "key", type: "key", name: "Menu key", description: "Opens and closes the menu.", default: "Tab" },
+          { id: "ball", type: "bool", name: "Always show the floating button", description: "The round button that opens the menu. Shown on touch screens anyway.", default: false },
+        ],
+      });
+
+      // Category -> Eclipse setting ids. A "!" prefix means "QOLMod name
+      // differs"; the shown name is given after "=".
+      const CATS = [
+        ["level", "Level", [
+          "player.noclip", "level.showhitboxes", "player.showtrajectory", "level.startpos_switcher", "level.smartstartpos",
+          "bypass.instantcomplete", "level.autopracticemode", "player.autoclick", "player.jumphack", "level.forceplatformer",
+          "level.platgamemodes", "level.autopickupcoins", "level.freeze_attempts", "level.hitbox_multiplier", "player.respawndelay",
+          "level.nomirror", "level.instantmirror", "level.stoptrigondeath", "level.hidepause", "level.accuratepercentage",
+          "level.practicecoins", "level.zeropercentpractice", "level.confirmrestart", "level.confirmpractice", "level.confirmfullreset",
+          "level.pausecount", "level.layoutmode", "player.autokill", "player.framestepper", "player.shipcopter",
+          "level.allpassable", "level.checkpointdelay", "level.randomseed", "level.pauseduringcomplete", "level.legacyreversephysics",
+        ]],
+        ["universal", "Universal", [
+          "global.fpsbypass", "global.transitionspeed", "bypass.practicemusic", "bypass.musiccustomizer", "bypass.unlockicons",
+          "bypass.unlockmainlevels", "bypass.unlockshops", "bypass.unlockvaults", "bypass.unlockpaths", "bypass.fastchests",
+          "level.autosongdownload", "bypass.charfilter", "bypass.charlimit", "global.show-taps", "global.pitchshift",
+          "global.click-between-frames", "global.clickbetweensteps", "global.safemode", "global.autosafemode", "global.lockcursor",
+          "global.transparentlists", "global.noshortnumbers", "bypass.commenthistory", "bypass.showspamcomments", "bypass.allowlowvolume",
+          "bypass.checkpointlimit", "bypass.levelkick", "bypass.menugameplay", "bypass.pausebuffering", "global.compacteditorlevels",
+          "global.compactprofilecomments", "global.vsync",
+        ]],
+        ["creator", "Creator", [
+          "bypass.verifyhack", "bypass.copybypass", "creator.leveledit", "creator.nocopymark", "creator.hideui", "creator.freescroll",
+          "creator.editorwave", "creator.resetpercentonsave", "creator.hidetriggers", "level.showhitboxes.editor", "labels.show-in-editor",
+        ]],
+        ["cosmetic", "Cosmetic", [
+          "player.nodeatheffect", "player.norespawnflash", "level.noglow", "level.noparticles", "level.noshader", "level.noendshake",
+          "player.norobotfire", "player.nospiderdash", "player.notrail", "player.alwaystrail", "player.solidwavetrail",
+          "player.customwavetrail", "player.nowavetrailbehind", "player.wavetrailondeath", "player.forceghosttrail", "player.noghosttrail",
+          "player.noplatformersquish", "level.noportallightning", "player.hideplayer", "player.nohidetrigger", "level.hidelevelcomplete",
+          "player.novehicleparticles", "player.ballrotation", "level.legacytrail", "level.showtriggers", "level.autoldm",
+          "level.mutelevelsfx", "player.mutelevelaudioondeath", "level.nomusicfadeout",
+        ]],
+        ["speedhack", "Speedhack", ["global.speedhack", "global.audiospeed", "global.audiospeed.sync"]],
+        ["icon", "Icon Effects", ["@web.rainbow-icons", "@kittenchilly.randomize_icon_on_death", "@abb2k.custom_icon_size"]],
+        ["labels", "Labels", ["labels.visible", "labels.cheat-indicator.visible", "level.accuratepercentage", "level.startpos_switcher.label"]],
+        ["config", "Config", []],
+      ];
+      // Simple line icons (drawn for this page).
+      const ICONS = {
+        level: '<path d="M7 4l13 8-13 8z"/>',
+        universal: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+        creator: '<path d="M4 20l9-9M14 4l6 6-3 3-6-6zM4 4l5 5M6 4H4v2"/>',
+        cosmetic: '<path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/>',
+        speedhack: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
+        icon: '<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 10h.01M15 10h.01M9 15h6"/>',
+        labels: '<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="7.5" r="1.2"/>',
+        config: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/>',
+        search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+        favs: '<path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/>',
+      };
+      const svg = (name) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONS[name] + "</svg>";
+
+      const css = `
+#qol-root{position:fixed;inset:0;z-index:99990;display:flex;align-items:center;justify-content:center;background:#0006;font:600 15px/1.25 system-ui,"Segoe UI",Roboto,sans-serif;color:#fff;user-select:none}
+#qol-root[hidden]{display:none}
+#qol-panel{width:min(94vw,1000px);height:min(88vh,560px);display:flex;gap:10px;padding:12px;box-sizing:border-box;border-radius:22px;background:linear-gradient(135deg,#8d7bff,#c46cf2);box-shadow:0 10px 40px #0008}
+#qol-side{width:30%;max-width:250px;display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:14px;background:#4b3a8acc;overflow:auto}
+#qol-side .qol-gap{flex:1}
+.qol-cat{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:9px;background:#2b2150;border:2px solid transparent;color:#d9d2f5;cursor:pointer;font-size:15px;text-align:left}
+.qol-cat svg{width:22px;height:22px;flex:none}
+.qol-cat.on{border-color:#fff;color:#fff}
+.qol-cat:hover{background:#352866}
+#qol-main{flex:1;display:flex;flex-direction:column;gap:8px;min-width:0;padding:8px;border-radius:14px;background:#4b3a8acc}
+#qol-search{display:none;padding:8px 12px;border-radius:9px;border:0;background:#2b2150;color:#fff;font:inherit;outline:none}
+#qol-search.on{display:block}
+#qol-grid{flex:1;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));align-content:start;gap:6px}
+.qol-cell{display:flex;align-items:center;gap:8px;min-height:40px;padding:6px 8px;border-radius:9px;background:#2b2150}
+.qol-cell .qol-name{flex:1;min-width:0;cursor:pointer}
+.qol-cell .qol-name small{display:block;color:#ffb36b;font-size:11px;font-weight:600}
+.qol-check{flex:none;width:24px;height:24px;border-radius:6px;border:2px solid #cfc6ff;background:#1b1436;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.qol-check.on{background:#5ee05a;border-color:#2c8f2a}
+.qol-check.on::after{content:"";width:6px;height:12px;border:solid #12360f;border-width:0 3px 3px 0;transform:translateY(-1px) rotate(45deg)}
+.qol-btn{flex:none;padding:3px 8px;border-radius:7px;border:0;background:#6f5bd6;color:#fff;font:inherit;font-size:13px;cursor:pointer}
+.qol-btn:hover{background:#8270e6}
+.qol-star{flex:none;cursor:pointer;color:#6d5fa8;width:18px;height:18px}
+.qol-star.on{color:#ffd54a}
+.qol-num{width:74px;padding:3px 6px;border-radius:6px;border:0;background:#1b1436;color:#fff;font:inherit;font-size:13px}
+.qol-sub{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;padding:6px;border-radius:9px;background:#1f1840}
+.qol-note{grid-column:1/-1;padding:8px 10px;color:#e8e2ff;font-weight:500}
+#qol-ball{position:fixed;z-index:99989;left:14px;top:40%;width:54px;height:54px;border-radius:50%;background:linear-gradient(135deg,#8d7bff,#c46cf2);border:3px solid #fff;box-shadow:0 3px 10px #0007;display:flex;align-items:center;justify-content:center;color:#fff;font:800 15px system-ui,sans-serif;touch-action:none;cursor:pointer}
+#qol-ball[hidden]{display:none}
+`;
+      let root = null, grid = null, search = null, ball = null, current = "level", expanded = null;
+      const E = () => window.Eclipse;
+      const comp = (id) => E() && E().byId.get(id);
+      const usable = (c) => c && !c.unavailable && ["toggle", "float", "int"].includes(c.type);
+      function nameOf(c) {
+        try {
+          return E().title(c);
+        } catch (titleError) {
+          return c.id;
+        }
+      }
+      function descOf(c) {
+        try {
+          return E().description ? E().description(c) || "" : "";
+        } catch (descError) {
+          return "";
+        }
+      }
+      function isOn(c) {
+        return !!E().config.get(c.toggleId || c.id, false);
+      }
+      function setOn(c, on) {
+        if (isOn(c) !== on) E().activate(c);
+        refresh();
+      }
+      function children(c) {
+        const out = [];
+        for (const other of E().components.values()) {
+          if (other !== c && other.id && other.id.startsWith(c.id + ".") && usable(other) && other.id !== c.toggleId) out.push(other);
+        }
+        return out;
+      }
+
+      function el(tag, cls, html) {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (html !== undefined) node.innerHTML = html;
+        return node;
+      }
+      function numberInput(c) {
+        const input = el("input", "qol-num");
+        input.type = "number";
+        if (isFinite(c.min)) input.min = c.min;
+        if (isFinite(c.max)) input.max = c.max;
+        input.step = c.type === "int" ? 1 : c.step || 0.1;
+        input.value = E().config.get(c.id, c.default);
+        input.addEventListener("keydown", (event) => event.stopPropagation());
+        input.addEventListener("change", () => {
+          let v = Number(input.value);
+          if (!isFinite(v)) v = c.default;
+          if (isFinite(c.min)) v = Math.max(c.min, v);
+          if (isFinite(c.max)) v = Math.min(c.max, v);
+          if (c.type === "int") v = Math.round(v);
+          input.value = v;
+          E().config.set(c.id, v);
+          if (c.onChange) {
+            try {
+              c.onChange(v);
+            } catch (changeError) {}
+          }
+          if (E().ui && E().ui.refresh) E().ui.refresh();
+        });
+        return input;
+      }
+      // One switch. `c` is an Eclipse component, or a page mod ("@id").
+      function cell(entry) {
+        const row = el("div", "qol-cell");
+        if (typeof entry === "string" && entry.startsWith("@")) {
+          const pageMod = loader.getMod(entry.slice(1));
+          if (!pageMod) return null;
+          const check = el("div", "qol-check" + (pageMod.enabled ? " on" : ""));
+          check.onclick = () => {
+            pageMod.setEnabled(!pageMod.enabled);
+            refresh();
+          };
+          const name = el("div", "qol-name");
+          name.textContent = pageMod.name;
+          name.title = pageMod.description || "";
+          name.onclick = check.onclick;
+          const more = el("button", "qol-btn", "Settings");
+          more.onclick = () => {
+            close();
+            loader.openMenu && loader.openMenu(pageMod.id);
+          };
+          row.append(check, name, more);
+          return row;
+        }
+        const c = comp(entry);
+        if (!usable(c)) return null;
+        const hasCheck = c.type === "toggle" || !!c.toggleId;
+        if (hasCheck) {
+          const check = el("div", "qol-check" + (isOn(c) ? " on" : ""));
+          check.onclick = () => setOn(c, !isOn(c));
+          row.append(check);
+        }
+        const name = el("div", "qol-name");
+        name.textContent = nameOf(c);
+        if (E().cheats.some((cheat) => cheat.component === c)) name.append(el("small", "", "Cheat"));
+        name.title = descOf(c);
+        if (hasCheck) name.onclick = () => setOn(c, !isOn(c));
+        row.append(name);
+        if (c.type !== "toggle") row.append(numberInput(c));
+        const subs = children(c);
+        if (subs.length) {
+          const more = el("button", "qol-btn", expanded === c.id ? "Less" : "...");
+          more.title = "Options";
+          more.onclick = () => {
+            expanded = expanded === c.id ? null : c.id;
+            render();
+          };
+          row.append(more);
+        }
+        const star = el("div", "qol-star" + (store.favs.includes(c.id) ? " on" : ""), svg("favs"));
+        star.title = "Favourite";
+        star.onclick = () => {
+          store.favs = store.favs.includes(c.id) ? store.favs.filter((f) => f !== c.id) : store.favs.concat([c.id]);
+          saveStore();
+          render();
+        };
+        row.append(star);
+        const frag = document.createDocumentFragment();
+        frag.append(row);
+        if (expanded === c.id) {
+          const box = el("div", "qol-sub");
+          for (const sub of subs) {
+            const subCell = cell(sub.id);
+            if (subCell) box.append(subCell);
+          }
+          frag.append(box);
+        }
+        return frag;
+      }
+      function note(text) {
+        const n = el("div", "qol-note");
+        n.textContent = text;
+        return n;
+      }
+      function render() {
+        if (!root) return;
+        for (const b of root.querySelectorAll(".qol-cat")) b.classList.toggle("on", b.dataset.cat === current);
+        search.classList.toggle("on", current === "search");
+        grid.replaceChildren();
+        if (!E() || !E().enabled()) {
+          grid.append(note("QOLMod uses the Eclipse Menu's hacks. Turn Eclipse Menu back on in the mods list, then reopen this menu."));
+          const b = el("button", "qol-btn", "Open the mods list");
+          b.onclick = () => {
+            close();
+            loader.openMenu && loader.openMenu("eclipse.eclipse-menu");
+          };
+          grid.append(b);
+          return;
+        }
+        let ids = [];
+        if (current === "search") {
+          const q = search.value.trim().toLowerCase();
+          if (!q) {
+            grid.append(note("Type to search every QOLMod option."));
+            return;
+          }
+          const seen = new Set();
+          for (const [, , list] of CATS) for (const id of list) if (!seen.has(id)) seen.add(id) && ids.push(id);
+          ids = ids.filter((id) => {
+            if (id.startsWith("@")) {
+              const m = loader.getMod(id.slice(1));
+              return m && m.name.toLowerCase().includes(q);
+            }
+            const c = comp(id);
+            return c && nameOf(c).toLowerCase().includes(q);
+          });
+        } else if (current === "favs") {
+          ids = store.favs.slice();
+          if (!ids.length) grid.append(note("Press the star on any option to put it here."));
+        } else if (current === "config") {
+          grid.append(note("Menu key: " + (mod.settings.key || "Tab") + ". Shift+Tab opens the Eclipse Menu. Change the key in the mods list (QOLMod > settings)."));
+          const row = el("div", "qol-cell");
+          const check = el("div", "qol-check" + (mod.settings.ball ? " on" : ""));
+          check.onclick = () => {
+            mod.setSetting ? mod.setSetting("ball", !mod.settings.ball) : (mod.settings.ball = !mod.settings.ball);
+            updateBall();
+            render();
+          };
+          const name = el("div", "qol-name");
+          name.textContent = "Always show the floating button";
+          name.onclick = check.onclick;
+          row.append(check, name);
+          grid.append(row);
+          for (const [label, fn] of [
+            ["Open Eclipse Menu", () => (close(), E().ui && E().ui.open())],
+            ["Open mods list", () => (close(), loader.openMenu && loader.openMenu(mod.id))],
+            ["Turn every QOLMod switch off", () => {
+              for (const [, , list] of CATS) for (const id of list) {
+                const c = comp(id);
+                if (usable(c) && (c.type === "toggle" || c.toggleId) && isOn(c)) E().activate(c);
+              }
+              render();
+            }],
+          ]) {
+            const r = el("div", "qol-cell");
+            const b = el("button", "qol-btn", label);
+            b.onclick = fn;
+            r.append(b);
+            grid.append(r);
+          }
+          grid.append(note("QOLMod Web is a remake of QOLMod's menu for this page, not the real mod by TheSillyDoggo. Options QOLMod has that the web port can't do are left out."));
+          return;
+        } else {
+          ids = (CATS.find((cat) => cat[0] === current) || [, , []])[2];
+        }
+        for (const id of ids) {
+          const node = cell(id);
+          if (node) grid.append(node);
+        }
+      }
+      function refresh() {
+        if (root && !root.hidden) render();
+      }
+      function build() {
+        const style = el("style");
+        style.textContent = css;
+        document.head.append(style);
+        root = el("div");
+        root.id = "qol-root";
+        root.hidden = true;
+        const panel = el("div");
+        panel.id = "qol-panel";
+        const side = el("div");
+        side.id = "qol-side";
+        const addCat = (id, label, icon) => {
+          const b = el("button", "qol-cat", svg(icon) + "<span></span>");
+          b.lastChild.textContent = label;
+          b.dataset.cat = id;
+          b.onclick = () => {
+            current = id;
+            expanded = null;
+            render();
+            if (id === "search") setTimeout(() => search.focus(), 0);
+          };
+          side.append(b);
+        };
+        for (const [id, label] of CATS) addCat(id, label, id);
+        side.append(el("div", "qol-gap"));
+        addCat("search", "Search", "search");
+        addCat("favs", "Favourites", "favs");
+        const main = el("div");
+        main.id = "qol-main";
+        search = el("input");
+        search.id = "qol-search";
+        search.placeholder = "Search...";
+        search.addEventListener("input", render);
+        search.addEventListener("keydown", (event) => {
+          event.stopPropagation();
+          if (event.key === "Escape") close();
+        });
+        grid = el("div");
+        grid.id = "qol-grid";
+        main.append(search, grid);
+        panel.append(side, main);
+        root.append(panel);
+        root.addEventListener("pointerdown", (event) => {
+          if (event.target === root) close();
+        });
+        document.body.append(root);
+      }
+      let isOpen = false;
+      function open() {
+        if (!root) build();
+        if (E() && E().ui && E().ui.close) {
+          try {
+            E().ui.close();
+          } catch (closeError) {}
+        }
+        root.hidden = false;
+        isOpen = true;
+        render();
+        updateBall();
+      }
+      function close() {
+        if (!root) return;
+        root.hidden = true;
+        isOpen = false;
+        if (document.activeElement && root.contains(document.activeElement)) document.activeElement.blur();
+        updateBall();
+      }
+      window.QOLModWeb = { open, close, toggle: () => (isOpen ? close() : open()) };
+
+      const touch = () => "ontouchstart" in window || navigator.maxTouchPoints > 0;
+      function updateBall() {
+        if (!ball) {
+          ball = el("div", "", "QOL");
+          ball.id = "qol-ball";
+          ball.setAttribute("role", "button");
+          ball.setAttribute("aria-label", "QOLMod");
+          try {
+            if (store.ball) Object.assign(ball.style, store.ball);
+          } catch (ballError) {}
+          let drag = null;
+          ball.addEventListener("pointerdown", (event) => {
+            drag = { x: event.clientX, y: event.clientY, left: ball.offsetLeft, top: ball.offsetTop, moved: false };
+            ball.setPointerCapture(event.pointerId);
+            event.stopPropagation();
+          });
+          ball.addEventListener("pointermove", (event) => {
+            if (!drag) return;
+            const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+            if (Math.abs(dx) + Math.abs(dy) > 6) drag.moved = true;
+            if (drag.moved) {
+              ball.style.left = Math.max(0, Math.min(innerWidth - 54, drag.left + dx)) + "px";
+              ball.style.top = Math.max(0, Math.min(innerHeight - 54, drag.top + dy)) + "px";
+            }
+          });
+          ball.addEventListener("pointerup", (event) => {
+            event.stopPropagation();
+            if (drag && drag.moved) {
+              store.ball = { left: ball.style.left, top: ball.style.top };
+              saveStore();
+            } else {
+              isOpen ? close() : open();
+            }
+            drag = null;
+          });
+          document.body.append(ball);
+        }
+        ball.hidden = !(mod.enabled && window.__gdInputReady && !isOpen && (mod.settings.ball || touch()));
+      }
+      setInterval(() => {
+        try {
+          updateBall();
+        } catch (ballError) {}
+      }, 1000);
+      loader.onChange && loader.onChange(() => {
+        try {
+          updateBall();
+          if (!mod.enabled) close();
+        } catch (ballError) {}
+      });
+
+      // Added before Eclipse's own key handler, so Tab reaches QOLMod first
+      // and Shift+Tab is left for Eclipse.
+      window.addEventListener(
+        "keydown",
+        (event) => {
+          if (!mod.enabled || event.repeat || window.__gdModsOpen || window.__gdKeybindsOpen) return;
+          const typing = event.target && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
+          if (typing) return;
+          if (isOpen && event.code === "Escape") {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            close();
+            return;
+          }
+          if (event.code === (mod.settings.key || "Tab") && !event.shiftKey && window.__gdInputReady) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            isOpen ? close() : open();
+            return;
+          }
+          // While the menu is open, keys don't reach the game.
+          if (isOpen) event.stopImmediatePropagation();
+        },
+        true,
+      );
+    })();
     // Eclipse Menu assets: fonts (SIL OFL, subset to Latin), the mobile
     // button and the translations, from the Eclipse Menu package.
     window.EclipseAssets = {
