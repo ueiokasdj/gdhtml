@@ -8171,9 +8171,14 @@
       }
       function updateSwitcherUi(call) {
         if (!sp.ui) return;
+        const count = sp.objects.length,
+          show = on("level.startpos_switcher") && count > 0;
+        // Nothing to draw in most levels: skip the game calls unless the
+        // switcher is showing or has to be hidden.
+        if (!show && sp.uiShown === false && sp.uiFor === sp.ui) return;
+        sp.uiShown = show;
+        sp.uiFor = sp.ui;
         const ui = loader.cocos(call),
-          count = sp.objects.length,
-          show = on("level.startpos_switcher") && count > 0,
           text = sp.index + 1 + "/" + count,
           scale = value("label.startpos_switcher.scale", 0.6),
           c = value("label.startpos_switcher.color", [1, 1, 1, 1]),
@@ -9062,11 +9067,17 @@
         const layer = game.layer,
           level = layer ? mem.ptr(layer + OFF.level) : 0,
           stats = E.stats || { deaths: 0 },
-          date = new Date();
-        let percent = 0,
-          time = 0;
-        if (layer && call) percent = call.invoke("PlayLayer::getCurrentPercent", [layer]).f32;
-        else if (cachedVars) percent = cachedVars.realProgress;
+          previous = cachedVars;
+        let percent = null,
+          time = 0,
+          date = null;
+        // Labels usually use only a few variables, so the costly ones (game
+        // calls, string reads, clock formatting) are worked out when read.
+        const getPercent = () => {
+          if (percent === null) percent = layer && call ? call.invoke("PlayLayer::getCurrentPercent", [layer]).f32 : previous ? previous.realProgress : 0;
+          return percent;
+        };
+        const getDate = () => date || (date = new Date());
         if (layer) time = mem.f64(layer + (E.level ? E.level.L.attemptTime : 0x3c18));
         const decimals = config.get("level.accuratepercentage", false) ? value("level.accuratepercentage.amount", 2) : 0;
         const vars = {
@@ -9076,15 +9087,29 @@
           clicks: clicks.total,
           maxCps: clicks.max,
           attempt: layer ? mem.i32(layer + OFF.attempts) : 0,
-          progress: decimals ? Number(percent.toFixed(decimals)) : Math.floor(percent),
-          realProgress: percent,
+          get progress() {
+            return decimals ? Number(getPercent().toFixed(decimals)) : Math.floor(getPercent());
+          },
+          get realProgress() {
+            return getPercent();
+          },
           time: E.formatTime ? E.formatTime(time, true) : time.toFixed(2),
           levelTime: time,
-          clock: date.toLocaleTimeString("en-GB"),
-          clock12: date.toLocaleTimeString("en-US"),
-          hour: date.getHours(),
-          minute: date.getMinutes(),
-          second: date.getSeconds(),
+          get clock() {
+            return getDate().toLocaleTimeString("en-GB");
+          },
+          get clock12() {
+            return getDate().toLocaleTimeString("en-US");
+          },
+          get hour() {
+            return getDate().getHours();
+          },
+          get minute() {
+            return getDate().getMinutes();
+          },
+          get second() {
+            return getDate().getSeconds();
+          },
           isPracticeMode: game.practice,
           isTestMode: game.testMode,
           isPlatformer: game.platformer,
@@ -9094,16 +9119,26 @@
           runFrom: Math.floor(run.bestFrom),
           bestRun: Math.floor(run.best),
           noclip: on("player.noclip"),
-          noclipAccuracy: E.noclipAccuracy ? E.noclipAccuracy().toFixed(2) : "100.00",
+          get noclipAccuracy() {
+            return E.noclipAccuracy ? E.noclipAccuracy().toFixed(2) : "100.00";
+          },
           noclipDeaths: stats.deaths || 0,
           speedhack: on("global.speedhack.toggle"),
           speedhackSpeed: value("global.speedhack", 1),
           framestepper: on("player.framestepper"),
-          hasCheats: E.isCheating(),
-          isCheating: E.isCheating(),
-          levelName: level ? mem.gdString(level + 0x158) : "",
+          get hasCheats() {
+            return E.isCheating();
+          },
+          get isCheating() {
+            return E.isCheating();
+          },
+          get levelName() {
+            return level ? mem.gdString(level + 0x158) : "";
+          },
           levelID: level ? mem.i32(level + 0x150) : 0,
-          author: level ? mem.gdString(level + 0x1b8) : "",
+          get author() {
+            return level ? mem.gdString(level + 0x1b8) : "";
+          },
           levelAttempts: level ? mem.i32(level + 0x36c) : 0,
           levelStars: level ? mem.i32(level + 0x404) : 0,
           bestPercent: level ? mem.i32(level + 0x39c) : 0,
@@ -9111,7 +9146,9 @@
           playerX: 0,
           playerY: 0,
           editorMode: !!game.editor && !game.layer,
-          username: loader.cocos && call ? safe(() => loader.cocos(call).playerName()) : "",
+          get username() {
+            return loader.cocos && call ? safe(() => loader.cocos(call).playerName()) : "";
+          },
           modVersion: "1.9.4",
           gameVersion: "2.2091",
           emojis: EMOJI,
@@ -14531,11 +14568,12 @@
     // This page's game build (upstream's port build id). A downloaded copy
     // compares it with version.json in the repository to show the update notice.
     const GD_VERSION = "9274beaaad27e3fbd46ebce7";
-    // Like upstream: devices with little memory (or ?quality=low) render at
-    // 1280x720; ?quality=high keeps 1920x1080.
+    // Render size: 1920x1080 costs over twice the pixels of 1280x720, which
+    // is most of the frame time on Chromebooks, so the game renders at
+    // 1280x720. ?quality=high brings back 1920x1080.
     (function () {
       const quality = new URLSearchParams(location.search).get("quality");
-      if (quality === "low" || (quality !== "high" && navigator.deviceMemory > 0 && navigator.deviceMemory <= 4)) {
+      if (quality !== "high") {
         const canvas = document.getElementById("canvas");
         canvas.width = 1280;
         canvas.height = 720;
