@@ -26581,9 +26581,8 @@
           CODE_TO_VK[gameCode] ||
           (gameCode === keyEvent.code ? keyEvent.keyCode : 0) ||
           0;
-        if (isDown && gameCode === "Escape" && window.__gdSaveSoon) {
-          window.__gdSaveSoon();
-        }
+        // Esc no longer starts a save (the IndexedDB save on Esc lagged and
+        // crashed Chromebooks). Saves still run on their normal schedule.
         if (isDown) {
           var charCode = 0;
           if (keyEvent.key && keyEvent.key.length === 1) {
@@ -26812,7 +26811,6 @@
       document.addEventListener("webkitfullscreenchange", placeFullscreenButton);
       document.getElementById("gd-pause").addEventListener("click", () => {
         window.__gdPressKey("Escape");
-        window.__gdSaveSoon();
         focusGame();
       });
     })();
