@@ -18800,6 +18800,9 @@
       Geode.loadRemoteLogo = function (id) {
         const name = "remote-logo-" + id;
         if (Geode.hasSprite(name)) return Promise.resolve(name);
+        // Mods made for the web port ("web.*") aren't on Geode's index, so
+        // asking for their logo only gave 404 errors in the console.
+        if (/^web\./.test(id)) return Promise.resolve(null);
         if (!logoLoads.has(id)) {
           logoLoads.set(
             id,
@@ -21207,8 +21210,13 @@
           const ui = Geode.cocos(call);
           ui.setID(layer, "PlayLayer");
           for (const [name, id] of [["progressBar", "progress-bar"], ["percentageLabel", "percentage-label"], ["attemptLabel", "attempt-label"], ["infoLabel", "debug-text"]]) {
+            // Some levels leave one of these fields unset (garbage), which
+            // used to throw and skip the rest of the IDs.
             const node = mem.ptr(layer + OFF[name]);
-            if (node) ui.setID(node, id);
+            if (!node) continue;
+            try {
+              ui.setID(node, id);
+            } catch (idError) {}
           }
           const uiLayer = game.uiLayer();
           if (uiLayer) {
@@ -26226,7 +26234,7 @@
                   overlayHidden = true;
                   loadingOverlay.style.display = "none";
                   window.__gdAutoPauseEnabled = true;
-                  checkGameVersion();
+                  // (version check off: the update notice is disabled and the file is gone)
                 }
               }
               async function checkGameVersion() {
@@ -27044,6 +27052,58 @@
           var src2 = ctx.createBufferSource();`,
         },
         {
+          // Restarting a level (pause menu Restart, or replaying after a
+          // win) stops the music group, then seeks the same channel back to
+          // the start and resumes it. The stop had disconnected the channel's
+          // volume node and dropped its start function, so the resume made
+          // no sound: the music was gone until you left the level. A seek on
+          // a stopped channel now reconnects it and gives it a start
+          // function again.
+          name: "Music after restart",
+          find: `        c.base = b;
+        c.pausedAt = b;
+        c.ended = 0;`,
+          replace: `        if (!c.startFn && c.gain && s3 && ctx) {
+          try {
+            c.gain.disconnect();
+          } catch (_) {}
+          c.gain.connect((c.group && A.groups[c.group]) ? A.groups[c.group].gain : A.master);
+          c.gain.gain.value = (c.paused || c.pausedByGroup) ? 0 : c.vol;
+          c.startFn = function() {
+            if (!s3.buf || c.src || c.ended || c.paused || c.pausedByGroup) return;
+            var src4 = ctx.createBufferSource();
+            src4.buffer = s3.buf;
+            src4.loop = !!c.loop;
+            src4.playbackRate.value = c.pitch;
+            src4.connect(c.gain);
+            var off4 = c.base / 1e3;
+            if (off4 >= s3.buf.duration) off4 = 0;
+            try {
+              src4.start(ctx.currentTime, off4);
+            } catch (e) {
+              return;
+            }
+            c.src = src4;
+            c.when = ctx.currentTime;
+            c.base = off4 * 1e3;
+            src4.onended = function() {
+              if (c.src === src4) {
+                c.base = s3.len || c.base;
+                c.ended = 1;
+                c.src = null;
+                c.startFn = null;
+                try {
+                  c.gain.disconnect();
+                } catch (_) {}
+              }
+            };
+          };
+        }
+        c.base = b;
+        c.pausedAt = b;
+        c.ended = 0;`,
+        },
+        {
           // Route save files through window.__gdPersistSave (IndexedDB + localStorage).
           name: "Save mirroring",
           find: `    var nm = UTF8ToString(name);
@@ -27118,7 +27178,8 @@
               var requestFullscreen =
                 canvasFs.requestFullscreen || canvasFs.webkitRequestFullscreen;
               if (requestFullscreen) {
-                requestFullscreen.call(canvasFs);
+                var canvasRequest = requestFullscreen.call(canvasFs);
+                if (canvasRequest && canvasRequest.catch) canvasRequest.catch(function () {});
               }
             }
           }
@@ -27133,8 +27194,11 @@
         var page = document.documentElement,
           requestFullscreen =
             page.requestFullscreen || page.webkitRequestFullscreen;
-        if (requestFullscreen) {
-          requestFullscreen.call(page);
+        // Inside a frame without fullscreen permission (the chat) this only
+        // made a "Disallowed by permissions policy" error.
+        if (requestFullscreen && document.fullscreenEnabled !== false) {
+          var fsRequest = requestFullscreen.call(page);
+          if (fsRequest && fsRequest.catch) fsRequest.catch(function () {});
         }
       } catch (fullscreenError) {}
     }, { once: true });
@@ -27886,7 +27950,7 @@
       });
     })();
     </script>
-      <div id="gd-page-version" style="position:fixed;left:4px;bottom:2px;z-index:2147483647;font:10px/1.2 monospace;color:#fff;opacity:.45;text-shadow:0 0 2px #000;pointer-events:none;user-select:none">build 12-15.3</div>
-    <script>console.log("[gd] page build 12-15.3");</script>
+      <div id="gd-page-version" style="position:fixed;left:4px;bottom:2px;z-index:2147483647;font:10px/1.2 monospace;color:#fff;opacity:.45;text-shadow:0 0 2px #000;pointer-events:none;user-select:none">build 12-15.4</div>
+    <script>console.log("[gd] page build 12-15.4");</script>
 </body>
 </html>
