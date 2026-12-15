@@ -26107,7 +26107,9 @@
         // ones, which are 120 MB of the game files kept in memory. Then each
         // -uhd file points at its -hd version and its own bytes aren't kept.
         let dataSize = manifest.data.size;
-        if (document.getElementById("canvas").width < 1920) {
+        // Off by default: some backgrounds (e.g. the castle in Sakupen
+        // Circles) still load -uhd files and went black. Opt in with ?pack=1.
+        if (/[?&]pack=1\b/.test(location.search) && document.getElementById("canvas").width < 1920) {
           try {
             const packed = packGameFiles(glueScript, manifest.data.size);
             if (packed) {
