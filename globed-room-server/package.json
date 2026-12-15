@@ -1,0 +1,10 @@
+{
+  "name": "globed-room-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Globed rooms for the GD web port, over WebSocket or HTTP polling (proxy friendly)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}

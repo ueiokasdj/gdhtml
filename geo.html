@@ -11209,6 +11209,159 @@
       }
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+      // Room server mode: instead of one player's browser being the server
+      // over WebRTC (PeerJS), everyone connects to a Globed room server
+      // (globed-room-server) with WebSocket, or with plain HTTP polling,
+      // which also works through the GD relay when a network blocks the
+      // server. Set it in Globed's mod settings ("Room server"), or with
+      // ?globed-host=https://... in the link. Empty = the peer-to-peer mode.
+      const DEFAULT_ROOM_SERVER = "",
+        RELAY = "https://gd-webport-server1.vercel.app/?url=";
+      function roomServer() {
+        let url = new URLSearchParams(location.search).get("globed-host") || "";
+        if (!url && window.GlobedWeb && window.GlobedWeb.mod) url = window.GlobedWeb.mod.settings.roomServer || "";
+        if (!url) {
+          try {
+            url = localStorage.getItem("gd-globed-host") || "";
+          } catch (storageError) {}
+        }
+        url = (url || DEFAULT_ROOM_SERVER).trim().replace(/\/+$/, "");
+        if (url && !/^https?:\/\//.test(url)) url = "https://" + url;
+        return /^https?:\/\/[\w.-]+(:\d+)?$/.test(url) ? url : "";
+      }
+      // Server time (ms) -> local performance.now() timeline, so states that
+      // arrive in batches (polling) still play back smoothly.
+      const clock = { off: null };
+      function clockAt(serverTime) {
+        const d = performance.now() - serverTime;
+        if (clock.off === null || d > clock.off || d < clock.off - 2000) clock.off = d;
+        else clock.off += (d - clock.off) * 0.002;
+        return serverTime + clock.off;
+      }
+      // A connection to the room server over WebSocket.
+      function openSocket(base) {
+        return new Promise((resolve) => {
+          let ws;
+          try {
+            ws = new WebSocket(base.replace(/^http/, "ws") + "/ws");
+          } catch (socketError) {
+            resolve(null);
+            return;
+          }
+          const timer = setTimeout(() => {
+            try {
+              ws.close();
+            } catch (closeError) {}
+            resolve(null);
+          }, 8000);
+          ws.onerror = () => {
+            clearTimeout(timer);
+            resolve(null);
+          };
+          ws.onopen = () => {
+            clearTimeout(timer);
+            const conn = {
+              open: true,
+              kind: "websocket",
+              send: (msg) => conn.open && ws.readyState === 1 && ws.send(JSON.stringify(msg)),
+              close: () => {
+                conn.open = false;
+                try {
+                  ws.close();
+                } catch (closeError) {}
+              },
+              onMessage: null,
+              onClose: null,
+            };
+            ws.onmessage = (event) => {
+              let msg;
+              try {
+                msg = JSON.parse(event.data);
+              } catch (parseError) {
+                return;
+              }
+              if (conn.onMessage) conn.onMessage(msg);
+            };
+            ws.onclose = ws.onerror = () => {
+              if (!conn.open) return;
+              conn.open = false;
+              if (conn.onClose) conn.onClose();
+            };
+            resolve(conn);
+          };
+        });
+      }
+      // A connection to the room server over HTTP polling (proxy friendly).
+      // Outgoing messages are sent with each poll; position updates are
+      // merged so only the newest goes.
+      function pollConnection(endpoint, kind, start = true) {
+        const conn = {
+          open: true,
+          kind,
+          sid: "",
+          queue: [],
+          lastState: 0,
+          onMessage: null,
+          onClose: null,
+          send(msg) {
+            if (!conn.open) return;
+            if (msg.t === "state") {
+              conn.lastState = performance.now();
+              const index = conn.queue.findIndex((queued) => queued.t === "state");
+              if (index >= 0) conn.queue.splice(index, 1);
+            }
+            conn.queue.push(msg);
+          },
+          close() {
+            conn.open = false;
+          },
+          // One round trip; resolves false if it failed.
+          async flush(timeout = 15000) {
+            const msgs = conn.queue.splice(0, 100),
+              controller = new AbortController(),
+              timer = setTimeout(() => controller.abort(), timeout);
+            try {
+              const response = await fetch(endpoint, {
+                method: "POST",
+                headers: { "Content-Type": "text/plain" },
+                body: JSON.stringify({ sid: conn.sid, msgs }),
+                signal: controller.signal,
+                cache: "no-store",
+              });
+              if (!response.ok) throw new Error("HTTP " + response.status);
+              const answer = await response.json();
+              if (answer.error === "expired") throw new Error("expired");
+              if (answer.sid) conn.sid = answer.sid;
+              for (const msg of answer.msgs || []) if (conn.onMessage) conn.onMessage(msg);
+              return true;
+            } catch (pollError) {
+              // Keep unsent messages (except old positions) for the next try.
+              conn.queue.unshift(...msgs.filter((msg) => msg.t !== "state"));
+              return false;
+            } finally {
+              clearTimeout(timer);
+            }
+          },
+        };
+        if (start) (async () => {
+          let failures = 0;
+          await sleep(50);
+          while (conn.open) {
+            const ok = await conn.flush();
+            if (!conn.open) break;
+            failures = ok ? 0 : failures + 1;
+            if (failures >= 3) {
+              conn.open = false;
+              if (conn.onClose) conn.onClose();
+              break;
+            }
+            // Fast while playing a level, slower in menus.
+            await sleep(performance.now() - conn.lastState < 2000 ? 80 : 500);
+          }
+        })();
+        return conn;
+      }
+
       // ---------------------------------------------------------- events
       const listeners = new Map();
       function on(type, fn) {
@@ -11256,6 +11409,19 @@
         requestRoomList: (filter = "", page = 0) => send({ t: "requestRoomList", filter, page }),
         invite: (id) => send({ t: "invite", to: id }),
         isOwner: () => net.room.id !== 0 && net.room.owner === net.myId,
+        clockAt,
+        roomServer,
+        transport: "",
+        setRoomServer(url) {
+          try {
+            if (url) localStorage.setItem("gd-globed-host", String(url).trim());
+            else localStorage.removeItem("gd-globed-host");
+          } catch (storageError) {}
+          if (net.state !== "disconnected") {
+            disconnect();
+            connect();
+          }
+        },
       };
       function emptyRoom() {
         return { id: 0, name: "Global Room", owner: "", ownerName: "", pinned: "", teams: [], passcode: 0, settings: defaultSettings(), players: [], playerCount: 0 };
@@ -11325,6 +11491,11 @@
         retryTimer = 0;
         wantConnected = true;
         setState("connecting", "Connecting...");
+        if (roomServer()) {
+          retryCount = 0;
+          joinServer();
+          return;
+        }
         try {
           await loadPeerJs();
           const opened = await openPeer();
@@ -11370,9 +11541,18 @@
       // one still waiting, so only one attempt is ever in flight.
       async function joinServer() {
         const generation = ++joinGeneration,
-          current = () => wantConnected && generation === joinGeneration && !!peer && !peer.destroyed;
+          room = roomServer(),
+          current = () => wantConnected && generation === joinGeneration && (room ? true : !!peer && !peer.destroyed);
         for (let attempt = 0; current(); attempt++) {
           if (attempt < 2) setState("connecting", attempt ? "Reconnecting..." : "Connecting...");
+          if (room) {
+            const ok = await tryRoomServer(room, current);
+            if (ok || !current()) return;
+            // A free server may be asleep and take up to a minute to wake.
+            setState("connecting", "Can't reach the room server, still trying (" + (attempt + 1) + ")");
+            await sleep(Math.min(10000, 1500 * (attempt + 1)));
+            continue;
+          }
           const result = await tryConnect(current);
           if (result === "ok" || !current()) return;
           if (result === "absent" && (await tryBecomeServer(current))) return;
@@ -11382,6 +11562,54 @@
           if (result === "timeout" && attempt >= 1) setState("connecting", "Can't reach the room host, still trying (" + (attempt + 1) + ")");
           await sleep(400 + Math.random() * (attempt ? 2000 : 800));
         }
+      }
+
+      // Room server: WebSocket first, then polling straight to the server,
+      // then polling through the GD relay.
+      let socketBlocked = false;
+      async function tryRoomServer(base, current) {
+        const useConn = (conn) => {
+          serverConn = conn;
+          net.transport = conn.kind;
+          lastServerMessage = performance.now();
+          conn.onMessage = (msg) => {
+            lastServerMessage = performance.now();
+            if (msg && typeof msg === "object") handle(msg);
+          };
+          conn.onClose = () => serverLost(conn);
+        };
+        if (!socketBlocked) {
+          const conn = await openSocket(base);
+          if (conn && current()) {
+            useConn(conn);
+            sendHello();
+            return true;
+          }
+          if (conn) conn.close();
+          socketBlocked = true; // don't wait for it again this visit
+        }
+        for (const [endpoint, kind] of [
+          [base + "/poll", "polling"],
+          [RELAY + encodeURIComponent(base + "/poll"), "polling via relay"],
+        ]) {
+          if (!current()) return false;
+          // No background loop until the first poll works.
+          const conn = pollConnection(endpoint, kind, false);
+          useConn(conn);
+          sendHello();
+          const ok = await conn.flush(20000);
+          if (ok && current()) {
+            conn.close();
+            const live = pollConnection(endpoint, kind);
+            live.sid = conn.sid;
+            live.queue = conn.queue;
+            useConn(live);
+            return true;
+          }
+          conn.close();
+          if (serverConn === conn) serverConn = null;
+        }
+        return false;
       }
 
       function tryConnect(current) {
@@ -12185,7 +12413,7 @@
         remote.practice = !!msg.practice;
         remote.lastSeen = performance.now();
         if (msg.level && msg.p1) {
-          remote.states.push({ at: performance.now(), s: msg });
+          remote.states.push({ at: msg.st !== undefined ? net.clockAt(msg.st) : performance.now(), s: msg });
           if (remote.states.length > 8) remote.states.shift();
         }
       });
@@ -12548,6 +12776,7 @@
         settings: [
           { type: "button", name: "Open Globed", action: () => window.GlobedUI && window.GlobedUI.open() },
           { type: "title", name: "General" },
+          { id: "roomServer", type: "text", name: "Room server", description: "Address of a Globed room server (globed-room-server), e.g. https://aligd-globed.onrender.com. It also works through the GD relay when your network blocks it. Leave empty for the peer-to-peer mode.", default: "" },
           { id: "autoconnect", type: "bool", name: "Autoconnect", description: "Automatically connect to Globed when launching the game, if you were connected the last time.", default: true },
           { id: "invitesFrom", type: "choice", name: "Allow Invites From", description: "Controls who is allowed to invite you into rooms.", default: "everyone", options: [
             { value: "everyone", name: "Everyone" },
@@ -12595,6 +12824,15 @@
         ],
         onSettingChanged: () => {
           settingsDirty = true;
+          // A new room server: reconnect to it.
+          const room = net.roomServer();
+          if (room !== lastRoomServer) {
+            lastRoomServer = room;
+            if (net.state !== "disconnected") {
+              net.disconnect();
+              net.connect();
+            }
+          }
         },
         setup(mod) {
           mod.hook("PlayLayer::init", (call) => {
@@ -12728,7 +12966,9 @@
           if (!mod.enabled) net.disconnect();
         },
       });
-      let settingsDirty = false;
+      let settingsDirty = false,
+        lastRoomServer = "";
+      setTimeout(() => (lastRoomServer = net.roomServer()), 0);
 
       window.GlobedWeb = {
         net,
@@ -12771,6 +13011,394 @@
         isNameShown: (id) => (id === "self" ? false : mod.settings.showNames && visuals.has(id)),
       };
       window.addEventListener("beforeunload", () => net.disconnect());
+    })();
+    // Attempt Playback (web remake): records every attempt you play in a
+    // level and shows your past attempts as ghosts next to you, in real time,
+    // on later attempts. Written for the web port from the mod's description
+    // (manshoety's Attempt Playback); none of its code is used. Ghosts are
+    // real PlayerObjects (like Globed's players); recordings are kept per
+    // level in IndexedDB.
+    (function () {
+      const loader = GDModLoader,
+        mem = loader.mem,
+        OFF = {
+          player1: 0xdb8,
+          level: 0x878,
+          attemptTime: 0x3c18, // PlayLayer m_attemptTime (double)
+          isShip: 0x9c1,
+          isBird: 0x9c2,
+          isBall: 0x9c3,
+          isDart: 0x9c4,
+          isRobot: 0x9c5,
+          isSpider: 0x9c6,
+          isUpsideDown: 0x9c7,
+          isDead: 0x9c8,
+          isGoingLeft: 0x9ca,
+          isSwing: 0x9cc,
+          vehicleSize: 0x9f8,
+          platformer: 0x317e,
+        },
+        RGBA = 0x140,
+        MODES = ["cube", "ship", "ball", "ufo", "wave", "robot", "spider", "swing"],
+        MODE_TOGGLES = [
+          ["ship", "PlayerObject::toggleFlyMode"],
+          ["ball", "PlayerObject::toggleRollMode"],
+          ["ufo", "PlayerObject::toggleBirdMode"],
+          ["wave", "PlayerObject::toggleDartMode"],
+          ["robot", "PlayerObject::toggleRobotMode"],
+          ["spider", "PlayerObject::toggleSpiderMode"],
+          ["swing", "PlayerObject::toggleSwingMode"],
+        ],
+        MODE_FRAME = {
+          ship: "PlayerObject::updatePlayerShipFrame",
+          ball: "PlayerObject::updatePlayerRollFrame",
+          ufo: "PlayerObject::updatePlayerBirdFrame",
+          wave: "PlayerObject::updatePlayerDartFrame",
+          swing: "PlayerObject::updatePlayerSwingFrame",
+        },
+        STRIDE = 6, // t, x, y, rotation, mode, flags (1 up, 2 mini, 4 dead, 8 left)
+        MIN_STEP = 1 / 60,
+        DB_NAME = "gd-attempt-playback";
+
+      // ------------------------------------------------------------ storage
+      let dbPromise = null;
+      function db() {
+        if (!dbPromise) {
+          dbPromise = new Promise((resolve, reject) => {
+            const request = indexedDB.open(DB_NAME, 1);
+            request.onupgradeneeded = () => request.result.createObjectStore("levels");
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          }).catch((error) => {
+            dbPromise = null;
+            throw error;
+          });
+        }
+        return dbPromise;
+      }
+      async function dbDo(mode, fn) {
+        const database = await db();
+        return new Promise((resolve, reject) => {
+          const tx = database.transaction("levels", mode),
+            request = fn(tx.objectStore("levels"));
+          tx.oncomplete = () => resolve(request && request.result);
+          tx.onerror = tx.onabort = () => reject(tx.error);
+        });
+      }
+      const loadLevel = (key) => dbDo("readonly", (store) => store.get(key)).catch(() => null);
+      const saveLevel = (key, attempts) =>
+        dbDo("readwrite", (store) =>
+          store.put(
+            attempts.map((a) => ({ frames: a.frames.slice(0, a.n * STRIDE).buffer, n: a.n, died: a.died, done: a.done, at: a.at })),
+            key,
+          ),
+        ).catch((error) => console.warn("[attempt-playback] could not save", error));
+      const clearLevel = (key) => dbDo("readwrite", (store) => store.delete(key)).catch(() => {});
+      const clearAll = () => dbDo("readwrite", (store) => store.clear()).catch(() => {});
+
+      // -------------------------------------------------------------- state
+      const state = {
+        layer: 0,
+        key: "", // level key (GJGameLevel coin key without the coin number)
+        lastKey: "",
+        attempts: [], // finished attempts of this level, oldest first
+        loaded: false,
+        current: null, // the attempt being recorded
+        practice: false,
+        ghosts: [], // pool of { player, mode, mini, up, dead, shown, attempt }
+        saveTimer: 0,
+      };
+      const newAttempt = () => ({ frames: new Float32Array(STRIDE * 600), n: 0, died: false, done: false, at: Date.now() });
+      function push(attempt, values) {
+        if ((attempt.n + 1) * STRIDE > attempt.frames.length) {
+          const bigger = new Float32Array(attempt.frames.length * 2);
+          bigger.set(attempt.frames);
+          attempt.frames = bigger;
+        }
+        attempt.frames.set(values, attempt.n * STRIDE);
+        attempt.n++;
+      }
+      function finishAttempt() {
+        const attempt = state.current;
+        state.current = null;
+        if (!attempt || attempt.n < 10 || !state.key) return;
+        state.attempts.push(attempt);
+        const keep = mod.settings.keepAttempts;
+        if (state.attempts.length > keep) state.attempts.splice(0, state.attempts.length - keep);
+        scheduleSave();
+      }
+      function scheduleSave() {
+        clearTimeout(state.saveTimer);
+        const key = state.key,
+          attempts = state.attempts;
+        state.saveTimer = setTimeout(() => saveLevel(key, attempts), 1500);
+      }
+
+      // ------------------------------------------------------------- record
+      function modeOf(player) {
+        if (mem.u8(player + OFF.isShip)) return 1;
+        if (mem.u8(player + OFF.isBall)) return 2;
+        if (mem.u8(player + OFF.isBird)) return 3;
+        if (mem.u8(player + OFF.isDart)) return 4;
+        if (mem.u8(player + OFF.isRobot)) return 5;
+        if (mem.u8(player + OFF.isSpider)) return 6;
+        if (mem.u8(player + OFF.isSwing)) return 7;
+        return 0;
+      }
+      function record(call, layer, t) {
+        const attempt = state.current;
+        if (!attempt || attempt.died || attempt.done) return;
+        const last = attempt.n ? attempt.frames[(attempt.n - 1) * STRIDE] : -1;
+        const p1 = mem.ptr(layer + OFF.player1),
+          dead = mem.u8(p1 + OFF.isDead);
+        if (t - last < MIN_STEP && !dead) return;
+        const pos = call.invoke("cocos2d::CCNode::getPosition", [p1]).value,
+          flags =
+            (mem.u8(p1 + OFF.isUpsideDown) ? 1 : 0) |
+            (mem.f32(p1 + OFF.vehicleSize) !== 1 ? 2 : 0) |
+            (dead ? 4 : 0) |
+            (mem.u8(p1 + OFF.isGoingLeft) ? 8 : 0);
+        push(attempt, [t, mem.f32(pos), mem.f32(pos + 4), call.invoke("cocos2d::CCNode::getRotation", [p1]).f32, modeOf(p1), flags]);
+        if (dead) attempt.died = true;
+      }
+
+      // ----------------------------------------------------------- playback
+      // Which recorded attempts are shown: the newest, or the ones that got
+      // furthest.
+      function chosenAttempts() {
+        const count = mod.settings.ghostCount,
+          list = state.attempts.slice();
+        if (mod.settings.ghostChoice === "furthest") {
+          const reach = (a) => a.frames[(a.n - 1) * STRIDE + 1];
+          list.sort((a, b) => reach(b) - reach(a));
+          return list.slice(0, count);
+        }
+        return list.slice(-count);
+      }
+      function frameAt(attempt, t) {
+        const f = attempt.frames;
+        let lo = 0,
+          hi = attempt.n - 1;
+        if (t < f[0]) return null;
+        if (t >= f[hi * STRIDE]) return { i: hi, k: 0 };
+        while (hi - lo > 1) {
+          const mid = (lo + hi) >> 1;
+          if (f[mid * STRIDE] <= t) lo = mid;
+          else hi = mid;
+        }
+        const t0 = f[lo * STRIDE],
+          t1 = f[hi * STRIDE];
+        return { i: lo, k: t1 > t0 ? (t - t0) / (t1 - t0) : 0 };
+      }
+      const color = (rgb) => ({ bytes: Uint8Array.from([rgb[0], rgb[1], rgb[2], 0]) });
+      function profile() {
+        return (window.GlobedWeb && window.GlobedWeb.profile()) || { icons: { cube: 1 }, color1: [125, 255, 0], color2: [0, 255, 255] };
+      }
+      function setMode(call, ghost, mode) {
+        const p = ghost.player,
+          icons = profile().icons || {},
+          name = MODES[mode] || "cube";
+        for (const [toggleName, fn] of MODE_TOGGLES) call.invoke(fn, [p, 0, toggleName === "ship" ? 1 : 0]);
+        const toggle = MODE_TOGGLES.find(([toggleName]) => toggleName === name);
+        if (toggle) call.invoke(toggle[1], [p, 1, 0]);
+        if (MODE_FRAME[name]) call.invoke(MODE_FRAME[name], [p, icons[name] || 1]);
+        if (name === "cube" || name === "ship" || name === "ufo") call.invoke("PlayerObject::updatePlayerFrame", [p, icons.cube || 1]);
+        call.invoke("PlayerObject::updateGlowColor", [p]);
+        ghost.mode = mode;
+      }
+      function createGhost(call) {
+        const ui = loader.cocos(call),
+          layer = state.layer,
+          p1 = mem.ptr(layer + OFF.player1),
+          parent = ui.parent(p1);
+        if (!parent) return null;
+        const info = profile(),
+          icons = info.icons || {},
+          player = call.invoke("PlayerObject::create", [icons.cube || 1, icons.ship || 1, layer, parent, 1]).value;
+        if (!player) return null;
+        ui.add(parent, player, -1);
+        call.invoke("PlayerObject::setColor", [player + RGBA, color(info.color1 || [125, 255, 0])]);
+        call.invoke("PlayerObject::setSecondColor", [player, color(info.color2 || [0, 255, 255])]);
+        const ghost = { player, mode: 0, mini: 0, up: 0, dead: false, shown: true, attempt: null };
+        setMode(call, ghost, 0);
+        ui.inv("PlayerObject::setOpacity", [player + RGBA, Math.round(mod.settings.ghostOpacity * 255)]);
+        return ghost;
+      }
+      function hideGhost(ui, ghost) {
+        if (ghost.shown) {
+          ui.visible(ghost.player, false);
+          ghost.shown = false;
+        }
+      }
+      function play(call, t) {
+        const ui = loader.cocos(call),
+          show = mod.settings.showGhosts && state.loaded && !(state.practice && !mod.settings.ghostsInPractice),
+          chosen = show ? chosenAttempts() : [];
+        while (state.ghosts.length < chosen.length) {
+          const ghost = createGhost(call);
+          if (!ghost) break;
+          state.ghosts.push(ghost);
+        }
+        state.ghosts.forEach((ghost, index) => {
+          const attempt = chosen[index];
+          if (ghost.attempt !== attempt) {
+            ghost.attempt = attempt || null;
+            if (ghost.dead) {
+              call.invoke("PlayerObject::resetObject", [ghost.player]);
+              ghost.dead = false;
+              setMode(call, ghost, ghost.mode);
+              ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, Math.round(mod.settings.ghostOpacity * 255)]);
+            }
+          }
+          if (!attempt) return hideGhost(ui, ghost);
+          const at = frameAt(attempt, t);
+          if (!at) return hideGhost(ui, ghost);
+          const f = attempt.frames,
+            a = at.i * STRIDE,
+            b = Math.min(at.i + 1, attempt.n - 1) * STRIDE,
+            k = at.k,
+            flags = f[a + 5] | 0,
+            ended = at.i === attempt.n - 1;
+          if (ended) {
+            // The attempt is over: a death plays its effect once, then the
+            // ghost goes away.
+            if (attempt.died && !ghost.dead && mod.settings.deathEffects && t - f[a] < 0.5) {
+              ghost.dead = true;
+              ui.pos(ghost.player, f[a + 1], f[a + 2]);
+              call.invoke("PlayerObject::playerDestroyed", [ghost.player, 0]);
+            } else if (!ghost.dead || t - f[a] > 1.5) hideGhost(ui, ghost);
+            return;
+          }
+          if (ghost.dead) {
+            call.invoke("PlayerObject::resetObject", [ghost.player]);
+            ghost.dead = false;
+            setMode(call, ghost, ghost.mode);
+          }
+          const mode = f[a + 4] | 0,
+            up = flags & 1,
+            mini = (flags >> 1) & 1;
+          if (mode !== ghost.mode) setMode(call, ghost, mode);
+          if (mini !== ghost.mini) {
+            call.invoke("PlayerObject::togglePlayerScale", [ghost.player, mini, 1]);
+            ghost.mini = mini;
+          }
+          if (up !== ghost.up) {
+            call.invoke("PlayerObject::flipGravity", [ghost.player, up, 1]);
+            ghost.up = up;
+          }
+          const d = ((f[b + 3] - f[a + 3] + 540) % 360) - 180;
+          ui.pos(ghost.player, f[a + 1] + (f[b + 1] - f[a + 1]) * k, f[a + 2] + (f[b + 2] - f[a + 2]) * k);
+          ui.rotation(ghost.player, f[a + 3] + d * k);
+          if (!ghost.shown) {
+            ui.visible(ghost.player, true);
+            ghost.shown = true;
+          }
+        });
+      }
+      function refreshOpacity(call) {
+        const ui = loader.cocos(call);
+        for (const ghost of state.ghosts) if (!ghost.dead) ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, Math.round(mod.settings.ghostOpacity * 255)]);
+      }
+
+      // -------------------------------------------------------------- hooks
+      let opacityDirty = false;
+      const mod = loader.registerMod({
+        id: "manshoety.attemptplayback",
+        name: "Attempt Playback",
+        developer: "manshoety (web remake)",
+        version: "web 1.0",
+        description:
+          "Records every attempt in each level and shows your past attempts as ghosts while you play, in real time.\n\nThis is a web remake written for the web port (none of the original mod's code is used). Recordings are kept in your browser. Platformer levels are not recorded.",
+        enabledByDefault: true,
+        settings: [
+          { type: "title", name: "Ghosts" },
+          { id: "showGhosts", type: "bool", name: "Show ghosts", description: "Show past attempts as ghosts while you play.", default: true },
+          { id: "ghostCount", type: "int", name: "Ghosts shown", description: "How many past attempts play at once. Lots of ghosts can lag on slow computers.", min: 1, max: 50, default: 10 },
+          { id: "ghostChoice", type: "choice", name: "Which attempts", description: "Show the newest attempts, or the ones that got furthest.", default: "newest", options: [
+            { value: "newest", name: "Newest" },
+            { value: "furthest", name: "Furthest" },
+          ] },
+          { id: "ghostOpacity", type: "float", name: "Ghost opacity", min: 0.05, max: 1, step: 0.05, default: 0.5 },
+          { id: "deathEffects", type: "bool", name: "Ghost death effects", description: "Ghosts explode where that attempt died.", default: true },
+          { id: "ghostsInPractice", type: "bool", name: "Ghosts in practice", default: true },
+          { type: "title", name: "Recording" },
+          { id: "record", type: "bool", name: "Record attempts", default: true },
+          { id: "recordInPractice", type: "bool", name: "Record in practice", description: "Also record practice attempts (they start at your checkpoint).", default: false },
+          { id: "keepAttempts", type: "int", name: "Attempts kept per level", description: "Older attempts are deleted.", min: 10, max: 500, default: 100 },
+          { type: "button", name: "Delete this level's attempts", description: "Deletes the recordings of the level you played last.", action: () => {
+            const key = state.key || state.lastKey;
+            if (!key) return;
+            clearLevel(key);
+            if (state.key === key) state.attempts = [];
+          } },
+          { type: "button", name: "Delete all attempts", action: () => {
+            clearAll();
+            state.attempts = [];
+          } },
+        ],
+        onSettingChanged: () => {
+          opacityDirty = true;
+        },
+        setup(mod) {
+          mod.hook("PlayLayer::init", (call) => {
+            state.layer = call.arg(0);
+            state.key = "";
+            state.attempts = [];
+            state.loaded = false;
+            state.current = null;
+            state.practice = false;
+            state.ghosts = [];
+          });
+          mod.hook("PlayLayer::resetLevel", (call) => {
+            call.callOriginal();
+            if (call.arg(0) !== state.layer) return;
+            finishAttempt();
+            const recording = mod.settings.record && (!state.practice || mod.settings.recordInPractice) && !mem.u8(state.layer + OFF.platformer);
+            state.current = recording ? newAttempt() : null;
+          });
+          mod.hook("PlayLayer::togglePracticeMode", (call) => {
+            call.callOriginal();
+            state.practice = !!(call.arg(1) & 255);
+          });
+          mod.hook("PlayLayer::levelComplete", (call) => {
+            call.callOriginal();
+            if (state.current) state.current.done = true;
+          });
+          mod.hook("PlayLayer::onQuit", (call) => {
+            finishAttempt();
+            state.lastKey = state.key || state.lastKey;
+            state.layer = 0;
+            state.ghosts = []; // freed with the level
+            call.callOriginal();
+          });
+          mod.hook("GJBaseGameLayer::update", (call) => {
+            const layer = call.arg(0);
+            call.callOriginal();
+            if (layer !== state.layer || !mod.enabled) return;
+            if (!state.key) {
+              const level = mem.ptr(layer + OFF.level);
+              state.key = level ? "ap:" + mem.cString(call.invoke("GJGameLevel::getCoinKey", [level, 1]).value).replace(/_1$/, "") : "";
+              if (!state.key) return;
+              const key = state.key;
+              loadLevel(key).then((saved) => {
+                if (state.key !== key) return;
+                const old = (saved || []).map((a) => ({ frames: new Float32Array(a.frames), n: a.n, died: a.died, done: a.done, at: a.at }));
+                state.attempts = old.concat(state.attempts);
+                state.loaded = true;
+              });
+              if (!state.current && mod.settings.record && !mem.u8(layer + OFF.platformer)) state.current = newAttempt();
+            }
+            const t = mem.f64(layer + OFF.attemptTime);
+            record(call, layer, t);
+            if (opacityDirty) {
+              opacityDirty = false;
+              refreshOpacity(call);
+            }
+            play(call, t);
+          });
+        },
+      });
+      window.AttemptPlayback = { state, mod };
     })();
     // Globed's menus for the web port, rebuilt with the game's own UI classes
     // and Globed's sprites (MIT, loaded from Globed's GitHub repository): the
@@ -19964,6 +20592,12 @@
             description: "Feature-rich multiplayer mod", tags: ["online"],
             links: { community: "https://discord.gg/d56q5Dkdm3", homepage: "https://globed.dev", source: "https://github.com/GlobedGD/globed2" },
             notes: "The web port runs its own peer-to-peer Globed server, so you play with other webport players.",
+          },
+          "manshoety.attemptplayback": {
+            id: "manshoety.attemptplayback", name: "Attempt Playback", version: "v1.6.0", developers: ["manshoety"],
+            description: "Allows you to see past attempts as ghosts", tags: ["gameplay", "offline", "interface", "content"],
+            links: { community: "https://discord.gg/9MmXKBwvnA", source: "https://github.com/manshoety/AttemptPlaybackMod" },
+            notes: "A web remake (none of the original code is used): your attempts in each level are recorded in your browser and play back as ghosts on your next attempts.",
           },
           "web.level-thumbnails": {
             id: "cdc.level_thumbnails", name: "Level Thumbnails", version: "v2.6.1", developers: ["cdc", "prevter"],
