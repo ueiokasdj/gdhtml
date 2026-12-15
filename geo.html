@@ -12777,7 +12777,7 @@
         settings: [
           { type: "button", name: "Open Globed", action: () => window.GlobedUI && window.GlobedUI.open() },
           { type: "title", name: "General" },
-          { id: "roomServer", type: "text", name: "Room server", description: "Address of a Globed room server (globed-room-server), e.g. https://aligd-globed.onrender.com. It also works through the GD relay when your network blocks it. Leave empty for the default server (aligd-globed.onrender.com); type "p2p" for the old peer-to-peer mode.", default: "" },
+          { id: "roomServer", type: "text", name: "Room server", description: "Address of a Globed room server (globed-room-server), e.g. https://aligd-globed.onrender.com. It also works through the GD relay when your network blocks it. Leave empty for the default server (aligd-globed.onrender.com); type p2p for the old peer-to-peer mode.", default: "" },
           { id: "autoconnect", type: "bool", name: "Autoconnect", description: "Automatically connect to Globed when launching the game, if you were connected the last time.", default: true },
           { id: "invitesFrom", type: "choice", name: "Allow Invites From", description: "Controls who is allowed to invite you into rooms.", default: "everyone", options: [
             { value: "everyone", name: "Everyone" },
