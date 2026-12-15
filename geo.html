@@ -3209,6 +3209,40 @@
         },
       });
     })();
+    // UI images made for UHD (Geode, Jukebox, Globed sprites). The game
+    // picks its texture quality from the canvas: at 1920x1080 it uses UHD
+    // (4 pixels per point), below that HD (2 pixels per point), and an UHD
+    // image then shows twice as big ("Geode UI is huge on some screens").
+    // These are resized to the quality in use before they're written.
+    (function () {
+      const scale = () => {
+        const canvas = document.getElementById("canvas");
+        return canvas && canvas.width >= 1800 ? 1 : 0.5;
+      };
+      async function resized(bytes, factor) {
+        try {
+          const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" })),
+            width = Math.max(1, Math.round(bitmap.width * factor)),
+            height = Math.max(1, Math.round(bitmap.height * factor)),
+            canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(width, height) : Object.assign(document.createElement("canvas"), { width, height }),
+            context = canvas.getContext("2d");
+          context.imageSmoothingQuality = "high";
+          context.drawImage(bitmap, 0, 0, width, height);
+          if (bitmap.close) bitmap.close();
+          const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: "image/png" }) : await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+          return new Uint8Array(await blob.arrayBuffer());
+        } catch (resizeError) {
+          return bytes;
+        }
+      }
+      window.__gdUiImageScale = scale;
+      // Writes path + "", "-hd" and "-uhd" + ".png" for a UHD image.
+      window.__gdWriteUhdPng = async function (path, bytes) {
+        const factor = scale(),
+          out = factor === 1 ? bytes : await resized(bytes, factor);
+        for (const suffix of ["", "-hd", "-uhd"]) Module.FS.writeFile(path + suffix + ".png", out);
+      };
+    })();
     // Relay fallback for Geode Web and Jukebox downloads: try the site
     // directly, and if that fails (blocked by a school filter, no CORS, ...)
     // fetch it through the GD relay instead. A host that failed once goes
@@ -4640,10 +4674,11 @@
           } catch (mkdirError) {
             // already there
           }
-          for (const [name, base64] of Object.entries(sprites)) {
-            const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-            for (const suffix of ["", "-hd", "-uhd"]) Module.FS.writeFile("/Resources/jukebox/" + name + suffix + ".png", bytes);
-          }
+          await Promise.all(
+            Object.entries(sprites).map(([name, base64]) =>
+              window.__gdWriteUhdPng("/Resources/jukebox/" + name, Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))),
+            ),
+          );
         } catch (spriteError) {
           console.warn("[jukebox] sprites are missing", spriteError);
         }
@@ -11232,13 +11267,19 @@
       }
       // Server time (ms) -> local performance.now() timeline, so states that
       // arrive in batches (polling) still play back smoothly.
-      const clock = { off: null };
+      // The offset follows the fastest delivery (so players aren't shown
+      // later than needed); how much later other messages come (jitter)
+      // sets how far behind other players are drawn.
+      const clock = { off: null, jitter: 0 };
       function clockAt(serverTime) {
         const d = performance.now() - serverTime;
-        if (clock.off === null || d > clock.off || d < clock.off - 2000) clock.off = d;
-        else clock.off += (d - clock.off) * 0.002;
+        if (clock.off === null || d < clock.off || d > clock.off + 5000) clock.off = d;
+        else clock.off += (d - clock.off) * 0.0005; // clock drift
+        clock.jitter += (d - clock.off - clock.jitter) * 0.05;
         return serverTime + clock.off;
       }
+      // How far behind other players are drawn (ms).
+      const interpDelay = () => Math.max(80, Math.min(700, 40 + clock.jitter * 2.2));
       // A connection to the room server over WebSocket.
       function openSocket(base) {
         return new Promise((resolve) => {
@@ -11308,8 +11349,9 @@
             if (!conn.open) return;
             if (msg.t === "state") {
               conn.lastState = performance.now();
-              const index = conn.queue.findIndex((queued) => queued.t === "state");
-              if (index >= 0) conn.queue.splice(index, 1);
+              // Keep the last few positions so others see smooth movement.
+              const states = conn.queue.filter((queued) => queued.t === "state");
+              if (states.length >= 8) conn.queue.splice(conn.queue.indexOf(states[0]), 1);
             }
             conn.queue.push(msg);
           },
@@ -11411,6 +11453,7 @@
         invite: (id) => send({ t: "invite", to: id }),
         isOwner: () => net.room.id !== 0 && net.room.owner === net.myId,
         clockAt,
+        interpDelay,
         roomServer,
         transport: "",
         setRoomServer(url) {
@@ -12415,7 +12458,7 @@
         remote.lastSeen = performance.now();
         if (msg.level && msg.p1) {
           remote.states.push({ at: msg.st !== undefined ? net.clockAt(msg.st) : performance.now(), s: msg });
-          if (remote.states.length > 8) remote.states.shift();
+          if (remote.states.length > 40) remote.states.shift();
         }
       });
       net.on("death", (msg) => {
@@ -12632,7 +12675,7 @@
       function sample(remote, slot = remote.slot || 1) {
         // Interpolate between the two states around (now - delay).
         const states = remote.states,
-          target = performance.now() - INTERP_DELAY;
+          target = performance.now() - (states[states.length - 1].s.st !== undefined ? net.interpDelay() : INTERP_DELAY);
         if (!states.length) return null;
         let older = states[0],
           newer = states[states.length - 1];
@@ -12955,6 +12998,14 @@
             }
             updateVisuals(call);
           });
+          // While you're paused the level doesn't update, but other players
+          // keep playing: keep moving them.
+          loader.onFrame((call) => {
+            if (!local.layer || !local.paused || !local.ui) return;
+            try {
+              updateVisuals(call);
+            } catch (pausedError) {}
+          }, mod);
           // Keep the profile current (icon kit changes) while in menus.
           loader.onFrame((call) => {
             const now = performance.now();
@@ -13014,10 +13065,13 @@
       window.addEventListener("beforeunload", () => net.disconnect());
     })();
     // Attempt Playback (web remake): records every attempt you play in a
-    // level and shows your past attempts as ghosts next to you, in real time,
-    // on later attempts. Written for the web port from the mod's description
-    // (manshoety's Attempt Playback); none of its code is used. Ghosts are
-    // real PlayerObjects (like Globed's players); recordings are kept per
+    // level (positions and inputs). From the pause menu's Attempt Playback
+    // button, "Replay Best" restarts the level with your best attempt played
+    // by the real player (its recorded inputs, with noclip so small
+    // differences don't kill it) and your other attempts running beside it
+    // as ghosts that explode where they died; it loops until you press
+    // "Stop Replay". Written for the web port from how manshoety's mod works;
+    // none of its code is used (it has no license). Recordings are kept per
     // level in IndexedDB.
     (function () {
       const loader = GDModLoader,
@@ -13059,7 +13113,8 @@
         },
         STRIDE = 6, // t, x, y, rotation, mode, flags (1 up, 2 mini, 4 dead, 8 left)
         MIN_STEP = 1 / 60,
-        DB_NAME = "gd-attempt-playback";
+        DB_NAME = "gd-attempt-playback",
+        SORTS = ["Recent", "Best", "Random"];
 
       // ------------------------------------------------------------ storage
       let dbPromise = null;
@@ -13090,26 +13145,41 @@
       const saveLevel = (key, attempts) =>
         dbDo("readwrite", (store) =>
           store.put(
-            attempts.map((a) => ({ frames: a.frames.slice(0, a.n * STRIDE).buffer, n: a.n, died: a.died, done: a.done, at: a.at })),
+            attempts.map((a) => ({ frames: a.frames.slice(0, a.n * STRIDE).buffer, n: a.n, died: a.died, done: a.done, at: a.at, pct: a.pct, inputs: a.inputs })),
             key,
           ),
         ).catch((error) => console.warn("[attempt-playback] could not save", error));
       const clearLevel = (key) => dbDo("readwrite", (store) => store.delete(key)).catch(() => {});
-      const clearAll = () => dbDo("readwrite", (store) => store.clear()).catch(() => {});
 
       // -------------------------------------------------------------- state
       const state = {
         layer: 0,
-        key: "", // level key (GJGameLevel coin key without the coin number)
-        lastKey: "",
+        key: "",
         attempts: [], // finished attempts of this level, oldest first
         loaded: false,
         current: null, // the attempt being recorded
         practice: false,
         ghosts: [], // pool of { player, mode, mini, up, dead, shown, attempt }
         saveTimer: 0,
+        pauseLayer: 0,
       };
-      const newAttempt = () => ({ frames: new Float32Array(STRIDE * 600), n: 0, died: false, done: false, at: Date.now() });
+      const replay = {
+        armed: false, // start at the next restart
+        active: false,
+        best: null,
+        ghostList: [],
+        inputIndex: 0,
+        killed: false,
+        allowDeath: false,
+        injecting: false,
+        resetNext: false,
+        lastDt: 1 / 60,
+        // Load options (Replay Best popup).
+        count: 20,
+        sort: 0,
+        minPercent: 0,
+      };
+      const newAttempt = () => ({ frames: new Float32Array(STRIDE * 600), n: 0, died: false, done: false, at: Date.now(), pct: 0, inputs: [] });
       function push(attempt, values) {
         if ((attempt.n + 1) * STRIDE > attempt.frames.length) {
           const bigger = new Float32Array(attempt.frames.length * 2);
@@ -13133,6 +13203,20 @@
         const key = state.key,
           attempts = state.attempts;
         state.saveTimer = setTimeout(() => saveLevel(key, attempts), 1500);
+      }
+      const reach = (a) => (a.done ? 1e9 : 0) + (a.pct || 0) * 1000 + a.frames[(a.n - 1) * STRIDE + 1] / 1e5;
+      function bestAttempt() {
+        let best = null;
+        for (const attempt of state.attempts) if (attempt.inputs && (!best || reach(attempt) > reach(best))) best = attempt;
+        return best;
+      }
+      const bestPercent = () => state.attempts.reduce((m, a) => Math.max(m, a.done ? 100 : a.pct || 0), 0);
+      function chooseGhosts(best) {
+        let list = state.attempts.filter((a) => a !== best && (a.done ? 100 : a.pct || 0) >= replay.minPercent);
+        if (SORTS[replay.sort] === "Best") list.sort((a, b) => reach(b) - reach(a));
+        else if (SORTS[replay.sort] === "Random") list = list.map((a) => [Math.random(), a]).sort((a, b) => a[0] - b[0]).map((p) => p[1]);
+        else list.reverse();
+        return list.slice(0, replay.count);
       }
 
       // ------------------------------------------------------------- record
@@ -13160,22 +13244,11 @@
             (dead ? 4 : 0) |
             (mem.u8(p1 + OFF.isGoingLeft) ? 8 : 0);
         push(attempt, [t, mem.f32(pos), mem.f32(pos + 4), call.invoke("cocos2d::CCNode::getRotation", [p1]).f32, modeOf(p1), flags]);
+        if (dead || attempt.n % 15 === 0) attempt.pct = call.invoke("PlayLayer::getCurrentPercent", [layer]).f32;
         if (dead) attempt.died = true;
       }
 
-      // ----------------------------------------------------------- playback
-      // Which recorded attempts are shown: the newest, or the ones that got
-      // furthest.
-      function chosenAttempts() {
-        const count = mod.settings.ghostCount,
-          list = state.attempts.slice();
-        if (mod.settings.ghostChoice === "furthest") {
-          const reach = (a) => a.frames[(a.n - 1) * STRIDE + 1];
-          list.sort((a, b) => reach(b) - reach(a));
-          return list.slice(0, count);
-        }
-        return list.slice(-count);
-      }
+      // ------------------------------------------------------------ ghosts
       function frameAt(attempt, t) {
         const f = attempt.frames;
         let lo = 0,
@@ -13195,6 +13268,7 @@
       function profile() {
         return (window.GlobedWeb && window.GlobedWeb.profile()) || { icons: { cube: 1 }, color1: [125, 255, 0], color2: [0, 255, 255] };
       }
+      const opacity = () => Math.round(mod.settings.ghostOpacity * 255);
       function setMode(call, ghost, mode) {
         const p = ghost.player,
           icons = profile().icons || {},
@@ -13222,7 +13296,7 @@
         call.invoke("PlayerObject::setSecondColor", [player, color(info.color2 || [0, 255, 255])]);
         const ghost = { player, mode: 0, mini: 0, up: 0, dead: false, shown: true, attempt: null };
         setMode(call, ghost, 0);
-        ui.inv("PlayerObject::setOpacity", [player + RGBA, Math.round(mod.settings.ghostOpacity * 255)]);
+        ui.inv("PlayerObject::setOpacity", [player + RGBA, opacity()]);
         return ghost;
       }
       function hideGhost(ui, ghost) {
@@ -13231,10 +13305,15 @@
           ghost.shown = false;
         }
       }
-      function play(call, t) {
+      function reviveGhost(call, ui, ghost) {
+        call.invoke("PlayerObject::resetObject", [ghost.player]);
+        ghost.dead = false;
+        setMode(call, ghost, ghost.mode);
+        ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, opacity()]);
+      }
+      function playGhosts(call, t) {
         const ui = loader.cocos(call),
-          show = mod.settings.showGhosts && state.loaded && !(state.practice && !mod.settings.ghostsInPractice),
-          chosen = show ? chosenAttempts() : [];
+          chosen = replay.active ? replay.ghostList : [];
         while (state.ghosts.length < chosen.length) {
           const ghost = createGhost(call);
           if (!ghost) break;
@@ -13244,12 +13323,7 @@
           const attempt = chosen[index];
           if (ghost.attempt !== attempt) {
             ghost.attempt = attempt || null;
-            if (ghost.dead) {
-              call.invoke("PlayerObject::resetObject", [ghost.player]);
-              ghost.dead = false;
-              setMode(call, ghost, ghost.mode);
-              ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, Math.round(mod.settings.ghostOpacity * 255)]);
-            }
+            if (ghost.dead) reviveGhost(call, ui, ghost);
           }
           if (!attempt) return hideGhost(ui, ghost);
           const at = frameAt(attempt, t);
@@ -13258,23 +13332,21 @@
             a = at.i * STRIDE,
             b = Math.min(at.i + 1, attempt.n - 1) * STRIDE,
             k = at.k,
-            flags = f[a + 5] | 0,
-            ended = at.i === attempt.n - 1;
-          if (ended) {
-            // The attempt is over: a death plays its effect once, then the
-            // ghost goes away.
+            flags = f[a + 5] | 0;
+          if (at.i === attempt.n - 1) {
+            // That attempt is over: a death explodes once, then it's gone.
             if (attempt.died && !ghost.dead && mod.settings.deathEffects && t - f[a] < 0.5) {
               ghost.dead = true;
               ui.pos(ghost.player, f[a + 1], f[a + 2]);
+              if (!ghost.shown) {
+                ui.visible(ghost.player, true);
+                ghost.shown = true;
+              }
               call.invoke("PlayerObject::playerDestroyed", [ghost.player, 0]);
             } else if (!ghost.dead || t - f[a] > 1.5) hideGhost(ui, ghost);
             return;
           }
-          if (ghost.dead) {
-            call.invoke("PlayerObject::resetObject", [ghost.player]);
-            ghost.dead = false;
-            setMode(call, ghost, ghost.mode);
-          }
+          if (ghost.dead) reviveGhost(call, ui, ghost);
           const mode = f[a + 4] | 0,
             up = flags & 1,
             mini = (flags >> 1) & 1;
@@ -13296,9 +13368,190 @@
           }
         });
       }
-      function refreshOpacity(call) {
-        const ui = loader.cocos(call);
-        for (const ghost of state.ghosts) if (!ghost.dead) ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, Math.round(mod.settings.ghostOpacity * 255)]);
+
+      // ------------------------------------------------------------ replay
+      function beginReplay() {
+        replay.armed = false;
+        replay.best = bestAttempt();
+        if (!replay.best) return false;
+        replay.ghostList = chooseGhosts(replay.best);
+        replay.active = true;
+        restartReplay();
+        return true;
+      }
+      function restartReplay() {
+        replay.inputIndex = 0;
+        replay.killed = false;
+        replay.resetNext = false;
+        for (const ghost of state.ghosts) ghost.attempt = undefined; // revive on next frame
+      }
+      function stopReplay(call) {
+        replay.armed = false;
+        if (!replay.active) return;
+        replay.active = false;
+        replay.ghostList = [];
+        if (call) {
+          const ui = loader.cocos(call);
+          for (const ghost of state.ghosts) hideGhost(ui, ghost);
+        }
+      }
+      // Restart the level from the pause menu (closes it, like its button).
+      function restartFromPause(call) {
+        if (state.pauseLayer) call.invoke("PauseLayer::onRestart", [state.pauseLayer, 0]);
+        else replay.resetNext = true;
+      }
+      function startReplay(call) {
+        if (!bestAttempt()) return;
+        if (state.practice) call.invoke("PlayLayer::togglePracticeMode", [state.layer, 0]);
+        replay.armed = true;
+        replay.active = false;
+        restartFromPause(call);
+      }
+      function press(call, layer, input) {
+        replay.injecting = true;
+        try {
+          call.invoke("GJBaseGameLayer::handleButton", [layer, input[1], input[2], input[3]]);
+        } finally {
+          replay.injecting = false;
+        }
+      }
+
+      // ------------------------------------------------------------- menus
+      function kit(call) {
+        return window.Geode && window.Geode.cocos ? window.Geode.cocos(call) : loader.cocos(call);
+      }
+      function openMenu(ui) {
+        const best = bestAttempt(),
+          popup = ui.geodePopup(320, 230, "Attempt Playback");
+        const info = ui.label(
+          state.attempts.length + " attempts recorded" + (state.attempts.length ? "  |  best " + Math.floor(bestPercent()) + "%" : ""),
+          "bigFont.fnt",
+          0.4,
+        );
+        popup.place(info, "Top", [0, -45]);
+        if (replay.active || replay.armed) {
+          const stop = ui.textButton("Stop Replay", (k) => {
+            k.closePopup(popup);
+            stopReplay(k.call || null);
+            replay.resetNext = false;
+            restartFromPause(k.call ? k.call : k);
+          }, { background: "GJ_button_06.png", scale: 0.8 });
+          popup.place(stop, "Top", [0, -82], true);
+        } else {
+          const replayBest = ui.textButton("Replay Best", (k) => {
+            if (!best) return;
+            k.closePopup(popup);
+            openLoadMenu(k);
+          }, { background: best ? "GJ_button_01.png" : "GJ_button_04.png", scale: 0.8 });
+          popup.place(replayBest, "Top", [0, -82], true);
+          if (!best) {
+            const hint = ui.label(state.attempts.length ? "Play an attempt first (inputs are recorded from now on)" : "No attempts recorded in this level yet", "chatFont.fnt", 0.6);
+            popup.place(hint, "Top", [0, -110]);
+          }
+        }
+        // Ghost opacity.
+        const opacityLabel = ui.label("Ghost Opacity (" + Math.round(mod.settings.ghostOpacity * 100) + "%)", "bigFont.fnt", 0.35);
+        popup.place(opacityLabel, "Center", [0, -22]);
+        const slider = ui.slider(mod.settings.ghostOpacity, (k, value) => {
+          const v = Math.max(0.05, Math.round(value * 20) / 20);
+          mod.setSetting("ghostOpacity", v);
+          k.setText(opacityLabel, "Ghost Opacity (" + Math.round(v * 100) + "%)");
+        }, 0.7);
+        popup.place(slider, "Center", [0, -42]);
+        // Ghosts explode.
+        const explode = ui.toggler(mod.settings.deathEffects, (k, on) => mod.setSetting("deathEffects", on), 0.6);
+        popup.place(explode, "Bottom", [-70, 38], true);
+        const explodeLabel = ui.label("Ghosts Explode", "bigFont.fnt", 0.35);
+        ui.anchor(explodeLabel, 0, 0.5);
+        popup.place(explodeLabel, "Bottom", [-55, 38]);
+        // Delete this level's attempts.
+        const del = ui.textButton("Delete", (k) => {
+          k.confirm("Delete Attempts", "Delete every recorded attempt of this level?", "Cancel", "Delete", (k2, yes) => {
+            if (!yes) return;
+            if (state.key) clearLevel(state.key);
+            state.attempts = [];
+            k2.closePopup(popup);
+          });
+        }, { background: "GJ_button_06.png", scale: 0.55 });
+        popup.place(del, "Bottom", [95, 38], true);
+        ui.showPopup(popup);
+      }
+      function openLoadMenu(ui) {
+        const best = bestAttempt(),
+          total = state.attempts.filter((a) => a !== best).length,
+          popup = ui.geodePopup(300, 220, "Replay Best");
+        replay.count = Math.max(0, Math.min(replay.count, total));
+        if (!replay.count) replay.count = Math.min(20, total);
+        const countLabel = ui.label("", "bigFont.fnt", 0.5),
+          sortLabel = ui.label("", "bigFont.fnt", 0.4),
+          pctLabel = ui.label("", "bigFont.fnt", 0.4);
+        const refresh = (k) => {
+          const matching = state.attempts.filter((a) => a !== best && (a.done ? 100 : a.pct || 0) >= replay.minPercent).length;
+          k.setText(countLabel, "Load " + Math.min(replay.count, matching) + " of " + matching + " ghosts");
+          k.setText(sortLabel, "Sort: " + SORTS[replay.sort]);
+          k.setText(pctLabel, "Only past " + replay.minPercent + "%");
+        };
+        popup.place(countLabel, "Top", [0, -48]);
+        const step = (delta, x) => {
+          const button = ui.textButton((delta > 0 ? "+" : "-") + Math.abs(delta), (k) => {
+            replay.count = Math.max(0, Math.min(total, replay.count + delta));
+            refresh(k);
+          }, { scale: 0.5 });
+          popup.place(button, "Top", [x, -75], true);
+        };
+        step(-10, -105);
+        step(-1, -45);
+        step(1, 45);
+        step(10, 105);
+        const sort = ui.textButton("Sort", (k) => {
+          replay.sort = (replay.sort + 1) % SORTS.length;
+          refresh(k);
+        }, { scale: 0.5, background: "GJ_button_02.png" });
+        popup.place(sort, "Center", [-80, -5], true);
+        popup.place(sortLabel, "Center", [40, -5]);
+        const pctDown = ui.textButton("-5%", (k) => {
+          replay.minPercent = Math.max(0, replay.minPercent - 5);
+          refresh(k);
+        }, { scale: 0.45 });
+        const pctUp = ui.textButton("+5%", (k) => {
+          replay.minPercent = Math.min(100, replay.minPercent + 5);
+          refresh(k);
+        }, { scale: 0.45 });
+        popup.place(pctDown, "Center", [-100, -38], true);
+        popup.place(pctUp, "Center", [100, -38], true);
+        popup.place(pctLabel, "Center", [0, -38]);
+        const start = ui.textButton("Start", (k) => {
+          k.closePopup(popup);
+          startReplay(k.call || k);
+        }, { scale: 0.8 });
+        popup.place(start, "Bottom", [0, 28], true);
+        refresh(ui);
+        ui.showPopup(popup);
+      }
+      function addPauseButton(call, pause) {
+        const ui = kit(call),
+          menu = ui.getChildByID ? ui.getChildByID(pause, "left-button-menu") : 0;
+        const base = ui.frame("GJ_plainBtn_001.png"),
+          icon = ui.frame("GJ_playBtn2_001.png"),
+          [bw, bh] = ui.getSize(base);
+        if (icon) {
+          ui.scale(icon, (bh * 0.6) / ui.getSize(icon)[1]);
+          ui.pos(icon, bw / 2 + 1, bh / 2);
+          ui.add(base, icon);
+        }
+        ui.scale(base, 0.75);
+        const button = ui.button(base, (k) => openMenu(k));
+        if (ui.setID) ui.setID(button, "manshoety.attemptplayback/menu-button");
+        if (menu) {
+          ui.add(menu, button);
+          if (ui.updateLayout) ui.updateLayout(menu);
+        } else {
+          const own = ui.menu(),
+            [, h] = ui.winSize();
+          ui.pos(button, 30, h / 2);
+          ui.add(own, button);
+          ui.add(pause, own, 100);
+        }
       }
 
       // -------------------------------------------------------------- hooks
@@ -13307,35 +13560,18 @@
         id: "manshoety.attemptplayback",
         name: "Attempt Playback",
         developer: "manshoety (web remake)",
-        version: "web 1.0",
+        version: "web 2.0",
         description:
-          "Records every attempt in each level and shows your past attempts as ghosts while you play, in real time.\n\nThis is a web remake written for the web port (none of the original mod's code is used). Recordings are kept in your browser. Platformer levels are not recorded.",
+          "Records every attempt in each level, and lets you replay them in real time: pause, press the Attempt Playback button on the left of the pause menu and choose Replay Best. Your best attempt plays as you, with your other attempts as ghosts.\n\nA web remake written for the web port (none of the original mod's code is used). Recordings are kept in your browser. Platformer levels are not recorded.",
         enabledByDefault: true,
         settings: [
-          { type: "title", name: "Ghosts" },
-          { id: "showGhosts", type: "bool", name: "Show ghosts", description: "Show past attempts as ghosts while you play.", default: true },
-          { id: "ghostCount", type: "int", name: "Ghosts shown", description: "How many past attempts play at once. Lots of ghosts can lag on slow computers.", min: 1, max: 50, default: 10 },
-          { id: "ghostChoice", type: "choice", name: "Which attempts", description: "Show the newest attempts, or the ones that got furthest.", default: "newest", options: [
-            { value: "newest", name: "Newest" },
-            { value: "furthest", name: "Furthest" },
-          ] },
-          { id: "ghostOpacity", type: "float", name: "Ghost opacity", min: 0.05, max: 1, step: 0.05, default: 0.5 },
-          { id: "deathEffects", type: "bool", name: "Ghost death effects", description: "Ghosts explode where that attempt died.", default: true },
-          { id: "ghostsInPractice", type: "bool", name: "Ghosts in practice", default: true },
           { type: "title", name: "Recording" },
-          { id: "record", type: "bool", name: "Record attempts", default: true },
-          { id: "recordInPractice", type: "bool", name: "Record in practice", description: "Also record practice attempts (they start at your checkpoint).", default: false },
-          { id: "keepAttempts", type: "int", name: "Attempts kept per level", description: "Older attempts are deleted.", min: 10, max: 500, default: 100 },
-          { type: "button", name: "Delete this level's attempts", description: "Deletes the recordings of the level you played last.", action: () => {
-            const key = state.key || state.lastKey;
-            if (!key) return;
-            clearLevel(key);
-            if (state.key === key) state.attempts = [];
-          } },
-          { type: "button", name: "Delete all attempts", action: () => {
-            clearAll();
-            state.attempts = [];
-          } },
+          { id: "record", type: "bool", name: "Record Attempts", default: true },
+          { id: "recordInPractice", type: "bool", name: "Record in Practice", description: "Also record practice attempts (they start at your checkpoint).", default: false },
+          { id: "keepAttempts", type: "int", name: "Attempts kept per level", description: "Older attempts are deleted.", min: 10, max: 1000, default: 300 },
+          { type: "title", name: "Ghosts" },
+          { id: "ghostOpacity", type: "float", name: "Ghost Opacity", min: 0.05, max: 1, step: 0.05, default: 0.6 },
+          { id: "deathEffects", type: "bool", name: "Ghosts Explode", description: "Ghosts explode where that attempt died.", default: true },
         ],
         onSettingChanged: () => {
           opacityDirty = true;
@@ -13349,10 +13585,36 @@
             state.current = null;
             state.practice = false;
             state.ghosts = [];
+            state.pauseLayer = 0;
+            replay.armed = replay.active = false;
+            replay.ghostList = [];
           });
+          mod.hook("PauseLayer::customSetup", (call) => {
+            const pause = call.arg(0);
+            call.callOriginal();
+            if (!state.layer) return;
+            state.pauseLayer = pause;
+            try {
+              addPauseButton(call, pause);
+            } catch (buttonError) {
+              console.warn("[attempt-playback] pause button", buttonError);
+            }
+          });
+          for (const name of ["PlayLayer::resume", "PlayLayer::resumeAndRestart"]) {
+            mod.hook(name, () => {
+              state.pauseLayer = 0;
+            });
+          }
           mod.hook("PlayLayer::resetLevel", (call) => {
             call.callOriginal();
             if (call.arg(0) !== state.layer) return;
+            state.pauseLayer = 0;
+            if (replay.armed) beginReplay();
+            else if (replay.active) restartReplay();
+            if (replay.active) {
+              state.current = null; // replays aren't recorded
+              return;
+            }
             finishAttempt();
             const recording = mod.settings.record && (!state.practice || mod.settings.recordInPractice) && !mem.u8(state.layer + OFF.platformer);
             state.current = recording ? newAttempt() : null;
@@ -13362,20 +13624,57 @@
             state.practice = !!(call.arg(1) & 255);
           });
           mod.hook("PlayLayer::levelComplete", (call) => {
+            if (replay.active) {
+              // A replay never completes the level: it starts over.
+              replay.resetNext = true;
+              return call.skip();
+            }
             call.callOriginal();
-            if (state.current) state.current.done = true;
+            if (state.current) {
+              state.current.done = true;
+              state.current.pct = 100;
+            }
+          });
+          // Inputs: recorded for each attempt; while replaying, only the
+          // replay's own inputs reach the player.
+          mod.hook("GJBaseGameLayer::handleButton", (call) => {
+            const layer = call.arg(0);
+            if (layer !== state.layer) return;
+            if (replay.active && !replay.injecting) return call.skip();
+            if (replay.active || !state.current || state.current.died || state.current.done) return;
+            state.current.inputs.push([mem.f64(layer + OFF.attemptTime), call.arg(1) & 255, call.int(2), call.arg(3) & 255]);
+          });
+          // The replayed player has noclip, so it follows the best run even
+          // if it drifts a little; it dies where that run died.
+          mod.hook("PlayLayer::destroyPlayer", (call) => {
+            if (!replay.active || replay.allowDeath || call.arg(0) !== state.layer) return;
+            if (call.arg(1) === mem.ptr(state.layer + OFF.player1)) return call.skip();
           });
           mod.hook("PlayLayer::onQuit", (call) => {
-            finishAttempt();
-            state.lastKey = state.key || state.lastKey;
+            if (!replay.active) finishAttempt();
+            replay.armed = replay.active = false;
+            replay.ghostList = [];
             state.layer = 0;
             state.ghosts = []; // freed with the level
+            state.pauseLayer = 0;
             call.callOriginal();
           });
           mod.hook("GJBaseGameLayer::update", (call) => {
             const layer = call.arg(0);
-            call.callOriginal();
             if (layer !== state.layer || !mod.enabled) return;
+            if (replay.resetNext) {
+              replay.resetNext = false;
+              call.invoke("PlayLayer::resetLevel", [layer]);
+            }
+            const before = mem.f64(layer + OFF.attemptTime);
+            if (replay.active && replay.best) {
+              const inputs = replay.best.inputs;
+              while (replay.inputIndex < inputs.length && inputs[replay.inputIndex][0] <= before + replay.lastDt * 0.5) {
+                press(call, layer, inputs[replay.inputIndex]);
+                replay.inputIndex++;
+              }
+            }
+            call.callOriginal();
             if (!state.key) {
               const level = mem.ptr(layer + OFF.level);
               state.key = level ? "ap:" + mem.cString(call.invoke("GJGameLevel::getCoinKey", [level, 1]).value).replace(/_1$/, "") : "";
@@ -13383,23 +13682,42 @@
               const key = state.key;
               loadLevel(key).then((saved) => {
                 if (state.key !== key) return;
-                const old = (saved || []).map((a) => ({ frames: new Float32Array(a.frames), n: a.n, died: a.died, done: a.done, at: a.at }));
+                const old = (saved || []).map((a) => ({ frames: new Float32Array(a.frames), n: a.n, died: a.died, done: a.done, at: a.at, pct: a.pct || 0, inputs: a.inputs || null }));
                 state.attempts = old.concat(state.attempts);
                 state.loaded = true;
               });
-              if (!state.current && mod.settings.record && !mem.u8(layer + OFF.platformer)) state.current = newAttempt();
+              if (!state.current && !replay.active && mod.settings.record && !mem.u8(layer + OFF.platformer)) state.current = newAttempt();
             }
             const t = mem.f64(layer + OFF.attemptTime);
-            record(call, layer, t);
+            if (t > before) replay.lastDt = Math.min(0.1, t - before);
+            if (!replay.active) record(call, layer, t);
             if (opacityDirty) {
               opacityDirty = false;
-              refreshOpacity(call);
+              const ui = loader.cocos(call);
+              for (const ghost of state.ghosts) if (!ghost.dead) ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, opacity()]);
             }
-            play(call, t);
+            if (replay.active || state.ghosts.length) playGhosts(call, t);
+            // The best run died here: so does the replay (then it loops).
+            const best = replay.best;
+            if (replay.active && best && best.died && !replay.killed && t >= best.frames[(best.n - 1) * STRIDE]) {
+              replay.killed = true;
+              replay.allowDeath = true;
+              try {
+                call.invoke("PlayLayer::destroyPlayer", [layer, mem.ptr(layer + OFF.player1), 0]);
+              } finally {
+                replay.allowDeath = false;
+              }
+            }
           });
         },
+        onToggle: (mod) => {
+          if (!mod.enabled) {
+            replay.armed = replay.active = false;
+            replay.ghostList = [];
+          }
+        },
       });
-      window.AttemptPlayback = { state, mod };
+      window.AttemptPlayback = { state, replay, mod, startReplay, stopReplay, bestAttempt };
     })();
     // Globed's menus for the web port, rebuilt with the game's own UI classes
     // and Globed's sprites (MIT, loaded from Globed's GitHub repository): the
@@ -13500,7 +13818,7 @@
           const response = await fetch(url);
           if (!response.ok) throw new Error(response.status);
           const bytes = new Uint8Array(await response.arrayBuffer());
-          for (const suffix of ["", "-hd", "-uhd"]) Module.FS.writeFile("/Resources/globed/" + name + suffix + ".png", bytes);
+          await window.__gdWriteUhdPng("/Resources/globed/" + name, bytes);
           loaded.add(name);
         } catch (fetchError) {
           console.warn("[globed] Could not load sprite " + name, fetchError);
@@ -17380,8 +17698,8 @@
         }
       })();
       const writtenSprites = new Set();
-      function writeSprite(name, bytes) {
-        for (const suffix of ["", "-hd", "-uhd"]) Module.FS.writeFile("/Resources/geode/" + name + suffix + ".png", bytes);
+      async function writeSprite(name, bytes) {
+        await window.__gdWriteUhdPng("/Resources/geode/" + name, bytes);
         writtenSprites.add(name);
       }
       loader.beforeBoot(async () => {
@@ -17390,9 +17708,7 @@
         } catch (mkdirError) {
           // already there
         }
-        for (const [name, base64] of Object.entries(spriteData)) {
-          writeSprite(name, Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
-        }
+        await Promise.all(Object.entries(spriteData).map(([name, base64]) => writeSprite(name, Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)))));
       });
       Geode.hasSprite = (name) => writtenSprites.has(name);
       // Downloaded images (mod logos from the index) go in the same folder.
@@ -18451,10 +18767,8 @@
                 if (!response.ok) throw new Error("HTTP " + response.status);
                 return response.arrayBuffer();
               })
-              .then((buffer) => {
-                Geode.writeSprite(name, new Uint8Array(buffer));
-                return name;
-              })
+              .then((buffer) => Geode.writeSprite(name, new Uint8Array(buffer)))
+              .then(() => name)
               .catch(() => null),
           );
         }
@@ -20598,7 +20912,7 @@
             id: "manshoety.attemptplayback", name: "Attempt Playback", version: "v1.6.0", developers: ["manshoety"],
             description: "Allows you to see past attempts as ghosts", tags: ["gameplay", "offline", "interface", "content"],
             links: { community: "https://discord.gg/9MmXKBwvnA", source: "https://github.com/manshoety/AttemptPlaybackMod" },
-            notes: "A web remake (none of the original code is used): your attempts in each level are recorded in your browser and play back as ghosts on your next attempts.",
+            notes: "A web remake (none of the original code is used): every attempt is recorded in your browser. Pause and press the Attempt Playback button to replay your best run with your past attempts as ghosts.",
           },
           "web.level-thumbnails": {
             id: "cdc.level_thumbnails", name: "Level Thumbnails", version: "v2.6.1", developers: ["cdc", "prevter"],
@@ -27074,6 +27388,8 @@
         }
       };
       Module.gdKeyState = new Uint8Array(256);
+      const downCodes = new Set();
+      let lastEscapeDown = 0;
       function handleKey(keyEvent, isDown) {
         if (!isInputReady() || window.__gdKeybindsOpen || window.__gdModsOpen) {
           return;
@@ -27091,8 +27407,9 @@
         // Holding Esc auto-repeats it about 30 times a second. Each one used
         // to pause/unpause or go back a screen AND start a full save, which
         // could use up all the memory of a Chromebook. Only the first press
-        // counts.
-        if (isDown && keyEvent.repeat && (keyRemaps[keyEvent.code] || keyEvent.code) === "Escape") {
+        // counts. A "repeat" that arrives after the page already let go of
+        // Esc (focus lost, fullscreen exit) is a real new press, so it counts.
+        if (isDown && keyEvent.repeat && (keyRemaps[keyEvent.code] || keyEvent.code) === "Escape" && downCodes.has("Escape")) {
           keyEvent.preventDefault();
           return;
         }
@@ -27133,6 +27450,10 @@
         if (!vk) {
           return;
         }
+        if (isDown) {
+          downCodes.add(gameCode);
+          if (gameCode === "Escape") lastEscapeDown = performance.now();
+        } else downCodes.delete(gameCode);
         Module.gdKeyState[vk & 255] = isDown ? 1 : 0;
         var scanCode = CODE_TO_SCANCODE[gameCode] || 0,
           keyLParam = 1 | (scanCode << 16);
@@ -27158,6 +27479,40 @@
       window.addEventListener("keyup", function (kuEvent) {
         handleKey(kuEvent, false);
       }, true);
+      // A key whose keyup never arrives (Esc that left fullscreen, switching
+      // windows) stays held in the game, and its next press counts as a
+      // repeat and does nothing ("Esc sometimes doesn't work"). Release
+      // every held key when that can happen.
+      function releaseHeldKeys() {
+        for (const code of [...downCodes]) {
+          downCodes.delete(code);
+          if (isInputReady()) sendGameKey(code, false);
+        }
+        for (const code of Object.keys(heldRemaps)) delete heldRemaps[code];
+      }
+      window.addEventListener("blur", releaseHeldKeys);
+      document.addEventListener("visibilitychange", releaseHeldKeys);
+      let wasFullscreen = false;
+      function onFullscreenChange() {
+        const full = !!(document.fullscreenElement || document.webkitFullscreenElement);
+        releaseHeldKeys();
+        if (full) {
+          // In fullscreen the browser keeps Esc for itself; ask for it so it
+          // reaches the game (hold Esc to leave fullscreen). Not every
+          // browser or frame allows this.
+          try {
+            if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(["Escape"]).catch(() => {});
+          } catch (lockError) {}
+        } else if (wasFullscreen && performance.now() - lastEscapeDown > 500) {
+          // Fullscreen ended by an Esc the game never saw: pause the level
+          // like that Esc would have.
+          const g = window.GlobedWeb;
+          if (g && g.isInLevel() && g.local && !g.local.paused) window.__gdPressKey("Escape");
+        }
+        wasFullscreen = full;
+      }
+      document.addEventListener("fullscreenchange", onFullscreenChange);
+      document.addEventListener("webkitfullscreenchange", onFullscreenChange);
     })();
     (function () {
       const KEYBIND_ACTIONS = [
@@ -27477,7 +27832,7 @@
       });
     })();
     </script>
-      <div id="gd-page-version" style="position:fixed;left:4px;bottom:2px;z-index:2147483647;font:10px/1.2 monospace;color:#fff;opacity:.45;text-shadow:0 0 2px #000;pointer-events:none;user-select:none">build 12-15.1</div>
-    <script>console.log("[gd] page build 12-15.1");</script>
+      <div id="gd-page-version" style="position:fixed;left:4px;bottom:2px;z-index:2147483647;font:10px/1.2 monospace;color:#fff;opacity:.45;text-shadow:0 0 2px #000;pointer-events:none;user-select:none">build 12-15.2</div>
+    <script>console.log("[gd] page build 12-15.2");</script>
 </body>
 </html>
