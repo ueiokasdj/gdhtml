@@ -3213,6 +3213,29 @@
         },
       });
     })();
+    // Relay fallback for Geode Web and Jukebox downloads: try the site
+    // directly, and if that fails (blocked by a school filter, no CORS, ...)
+    // fetch it through the GD relay instead. A host that failed once goes
+    // straight to the relay for the rest of the visit.
+    (function () {
+      const RELAY = "https://gd-webport-server1.vercel.app/?url=",
+        viaRelay = new Set();
+      window.__gdRelayUrl = (url) => RELAY + encodeURIComponent(url);
+      window.__gdRelayFetch = async function (url, options) {
+        let host = "";
+        try {
+          host = new URL(url).hostname;
+        } catch (urlError) {}
+        if (!viaRelay.has(host)) {
+          try {
+            const response = await fetch(url, options);
+            if (response.ok) return response;
+          } catch (directError) {}
+          viaRelay.add(host);
+        }
+        return fetch(window.__gdRelayUrl(url), options);
+      };
+    })();
     // Jukebox (web port): swap any song (Newgrounds song IDs and main level
     // songs) for a NONG, from an MP3 you pick or from Song File Hub. NONGs
     // are kept in IndexedDB; the active one is written over the song file
@@ -3381,14 +3404,14 @@
           // Refresh at most once a day.
           if (response && Date.now() - Number(response.headers.get("x-fetched") || 0) > 86400000) response = null;
           if (!response) {
-            const fresh = await fetch(SFH_INDEX_URL, { cache: "no-store" });
+            const fresh = await window.__gdRelayFetch(SFH_INDEX_URL, { cache: "no-store" });
             if (!fresh.ok) throw new Error("HTTP " + fresh.status);
             const body = await fresh.blob();
             await cache.put(SFH_INDEX_URL, new Response(body, { headers: { "x-fetched": String(Date.now()) } }));
             response = new Response(body);
           }
         } catch (cacheError) {
-          response = await fetch(SFH_INDEX_URL);
+          response = await window.__gdRelayFetch(SFH_INDEX_URL);
         }
         const json = await response.json(),
           byId = new Map();
@@ -4065,7 +4088,7 @@
         refreshDropdown();
         try {
           if (!url) throw new Error("No URL specified");
-          const response = await fetch(url);
+          const response = await window.__gdRelayFetch(url);
           if (!response.ok) throw new Error("HTTP " + response.status);
           const length = Number(response.headers.get("content-length")) || 0,
             chunks = [];
@@ -17729,7 +17752,7 @@
       const serverCache = new Map(),
         detailCache = new Map();
       async function fetchJSON(url) {
-        const response = await fetch(url, { headers: { Accept: "application/json" } });
+        const response = await window.__gdRelayFetch(url, { headers: { Accept: "application/json" } });
         if (!response.ok) throw new Error("HTTP " + response.status);
         const json = await response.json();
         if (json.error) throw new Error(json.error);
@@ -17794,9 +17817,11 @@
           logoLoads.set(
             id,
             // Geode's CDN has no CORS headers, so logos come through an
-            // image proxy (resized to the size they are shown at).
+            // image proxy (resized to the size they are shown at), or through
+            // the GD relay if that is blocked.
             fetch("https://wsrv.nl/?url=cdn.geode-sdk.org/mods/" + encodeURIComponent(id) + "/logo.png&w=128&h=128&fit=inside&output=png")
-              .catch(() => fetch(API + "/mods/" + encodeURIComponent(id) + "/logo"))
+              .then((response) => (response.ok ? response : Promise.reject(new Error("HTTP " + response.status))))
+              .catch(() => fetch(window.__gdRelayUrl(API + "/mods/" + encodeURIComponent(id) + "/logo")))
               .then((response) => {
                 if (!response.ok) throw new Error("HTTP " + response.status);
                 return response.arrayBuffer();
