@@ -1661,6 +1661,7 @@
         callOriginal() {
           if (this.handled) return this.result();
           if (!runHandlers(this, this.index + 1)) {
+            this.ranOriginal = true;
             this.entry.bypass = true;
             if (!this.saved) this.saveArgs();
             if (profile) {
@@ -1695,6 +1696,38 @@
         invoke(target, args) {
           return invoke(this.cpu, target, args);
         }
+        // Run fn(call) once the game's function is done, without wrapping it.
+        // Use this instead of callOriginal() for code that must come after
+        // GJBaseGameLayer::update: the game sometimes has to wait in the
+        // middle of an update (a sound or file still loading), and it can't
+        // wait while a mod's JavaScript is wrapped around it. That froze the
+        // game with a black screen while the music kept playing (Dash 50%,
+        // Sakupen Circles). The callbacks run from the game's own
+        // PlayLayer::postUpdate (or the next frame), so nothing is nested.
+        after(fn) {
+          const handler = this.entry.handlers[this.index];
+          pendingAfter.push({ call: this, fn, mod: handler ? handler.mod : null });
+        }
+      }
+      const pendingAfter = [],
+        afterErrors = {};
+      function runAfter(call) {
+        if (!pendingAfter.length) return;
+        for (const item of pendingAfter.splice(0)) {
+          if (item.mod && !item.mod.enabled) continue;
+          try {
+            item.fn(call);
+          } catch (afterError) {
+            const id = item.mod ? item.mod.id : "hook";
+            afterErrors[id] = (afterErrors[id] || 0) + 1;
+            if (afterErrors[id] <= 5) console.error("[mods] " + id + " failed after " + item.call.entry.name, afterError);
+          }
+        }
+      }
+      // A skipped function never finishes, so its after-callbacks are dropped.
+      function dropAfter(call) {
+        if (!pendingAfter.length || call.ranOriginal) return;
+        for (let i = pendingAfter.length - 1; i >= 0; i--) if (pendingAfter[i].call === call) pendingAfter.splice(i, 1);
       }
 
       // Runs handlers from `start` on; each can skip the function or call
@@ -1731,13 +1764,17 @@
           const started = performance.now(),
             call = new HookCall(cpu, entry),
             handled = runHandlers(call, 0);
+          if (handled) dropAfter(call);
           const stat = profile[entry.name] || (profile[entry.name] = { calls: 0, ms: 0 });
           stat.calls++;
           // Time spent in mods only (not the game's own function).
           stat.ms += performance.now() - started - (call.originalMs || 0);
           return handled ? 1 : 0;
         }
-        return runHandlers(new HookCall(cpu, entry), 0) ? 1 : 0;
+        const call = new HookCall(cpu, entry);
+        if (!runHandlers(call, 0)) return 0;
+        dropAfter(call);
+        return 1;
       }
       // Hook timing for finding slow mods: loader.profile.start(), then
       // loader.profile.stop() returns {hook name: {calls, ms}}.
@@ -1885,8 +1922,13 @@
       // Every frame the game runs CCScheduler::update; queued work and
       // per-frame mod callbacks run there.
       const frameCallbacks = [];
+      // After-callbacks (HookCall.after) run when the level's update reaches
+      // postUpdate; anything left over runs at the start of the next frame.
+      hook("PlayLayer::postUpdate", (call) => runAfter(call));
+      hook("LevelEditorLayer::postUpdate", (call) => runAfter(call));
       hook("cocos2d::CCScheduler::update", (call) => {
         frameCpu = call.cpu;
+        runAfter(call);
         for (const callback of frameCallbacks) {
           if (callback.mod && !callback.mod.enabled) continue;
           try {
@@ -9284,18 +9326,19 @@
         if (!fields) return;
         const want = hitboxesWanted(layer);
         mem.setU8(layer + fields.debugDrawEnabled, want ? 1 : 0);
-        call.callOriginal();
-        debugNode = mem.ptr(layer + fields.debugDrawNode);
-        if (!debugNode) return;
-        if (!want) {
-          call.invoke("cocos2d::CCNode::setVisible", [debugNode, 0]);
-          return;
-        }
-        playerPositions = [mem.ptr(layer + OFF.player1), mem.ptr(layer + OFF.player2)].filter(Boolean).map((p) => [mem.f32(p + 0xa98), mem.f32(p + 0xa9c), p]);
-        call.invoke("GJBaseGameLayer::updateDebugDraw", [layer]);
-        drawExtras(call, layer);
-        call.invoke("cocos2d::CCNode::setVisible", [debugNode, 1]);
-        if (value("level.showhitboxes.hideplayer", false)) for (const [, , p] of playerPositions) call.invoke("cocos2d::CCNode::setVisible", [p, 0]);
+        call.after((call) => {
+          debugNode = mem.ptr(layer + fields.debugDrawNode);
+          if (!debugNode) return;
+          if (!want) {
+            call.invoke("cocos2d::CCNode::setVisible", [debugNode, 0]);
+            return;
+          }
+          playerPositions = [mem.ptr(layer + OFF.player1), mem.ptr(layer + OFF.player2)].filter(Boolean).map((p) => [mem.f32(p + 0xa98), mem.f32(p + 0xa9c), p]);
+          call.invoke("GJBaseGameLayer::updateDebugDraw", [layer]);
+          drawExtras(call, layer);
+          call.invoke("cocos2d::CCNode::setVisible", [debugNode, 1]);
+          if (value("level.showhitboxes.hideplayer", false)) for (const [, , p] of playerPositions) call.invoke("cocos2d::CCNode::setVisible", [p, 0]);
+        });
       }, () => on("level.showhitboxes") && (!!game.layer || !!game.editor));
       // A level only draws its hitboxes in practice mode (or after a death
       // with the game's "hitboxes on death" option).
@@ -12936,67 +12979,68 @@
           mod.hook("GJBaseGameLayer::update", (call) => {
             const layer = call.arg(0);
             if (layer !== local.layer) return;
-            call.callOriginal();
-            const ui = loader.cocos(call);
-            if (!local.level) {
-              const level = mem.ptr(layer + OFF.level);
-              local.level = level ? mem.cString(call.invoke("GJGameLevel::getCoinKey", [level, 1]).value).replace(/_1$/, "") : "";
-              refreshProfile(call);
-            }
-            if (!local.ui) createLevelUi(call);
-            if (settingsDirty) {
-              settingsDirty = false;
-              placePing(ui);
-              for (const visual of visuals.values()) applySettings(ui, visual);
-            }
-            updatePing(ui);
-            if (net.state !== "connected") {
-              pendingDeaths.length = 0;
-              updateVisuals(call);
-              return;
-            }
-            const now = performance.now();
-            if (now - local.lastSend >= SEND_INTERVAL) {
-              local.lastSend = now;
-              local.lastState = {
-                t: "state",
-                level: local.level,
-                percent: call.invoke("PlayLayer::getCurrentPercent", [layer]).f32,
-                p1: readPlayer(call, mem.ptr(layer + OFF.player1)),
-                p2: window.GlobedModes && window.GlobedModes.needsP2() ? readPlayer(call, mem.ptr(layer + OFF.player2)) : undefined,
-                slot: window.GlobedModes ? window.GlobedModes.slot() : 1,
-                paused: false,
-                practice: local.practice,
-              };
-              net.send(local.lastState);
-            }
-            // Deaths from other players: their death effect, and Death Link.
-            while (pendingDeaths.length) {
-              const death = pendingDeaths.shift();
-              if (death.level !== local.level || now - death.at > 2000) continue;
-              const visual = visuals.get(death.id);
-              if (visual && mod.settings.deathEffects && !visual.dead) {
-                visual.dead = true;
-                call.invoke("PlayerObject::playerDestroyed", [visual.player, 0]);
+            call.after((call) => {
+              const ui = loader.cocos(call);
+              if (!local.level) {
+                const level = mem.ptr(layer + OFF.level);
+                local.level = level ? mem.cString(call.invoke("GJGameLevel::getCoinKey", [level, 1]).value).replace(/_1$/, "") : "";
+                refreshProfile(call);
               }
-              // With teams, Death Link only affects teammates.
-              const me = playerInfo(net.myId),
-                them = playerInfo(death.id),
-                sameTeam = !net.room.settings.teams || !me || !them || me.team === them.team;
-              const modeKill = window.GlobedModes && window.GlobedModes.killsOnDeath(death);
-              if (((net.room.settings.deathlink && sameTeam) || modeKill) && death.real) {
-                const p1 = mem.ptr(layer + OFF.player1);
-                if (!mem.u8(p1 + OFF.isDead)) {
-                  local.killingFromLink = true;
-                  try {
-                    call.invoke("PlayLayer::destroyPlayer", [layer, p1, 0]);
-                  } finally {
-                    local.killingFromLink = false;
+              if (!local.ui) createLevelUi(call);
+              if (settingsDirty) {
+                settingsDirty = false;
+                placePing(ui);
+                for (const visual of visuals.values()) applySettings(ui, visual);
+              }
+              updatePing(ui);
+              if (net.state !== "connected") {
+                pendingDeaths.length = 0;
+                updateVisuals(call);
+                return;
+              }
+              const now = performance.now();
+              if (now - local.lastSend >= SEND_INTERVAL) {
+                local.lastSend = now;
+                local.lastState = {
+                  t: "state",
+                  level: local.level,
+                  percent: call.invoke("PlayLayer::getCurrentPercent", [layer]).f32,
+                  p1: readPlayer(call, mem.ptr(layer + OFF.player1)),
+                  p2: window.GlobedModes && window.GlobedModes.needsP2() ? readPlayer(call, mem.ptr(layer + OFF.player2)) : undefined,
+                  slot: window.GlobedModes ? window.GlobedModes.slot() : 1,
+                  paused: false,
+                  practice: local.practice,
+                };
+                net.send(local.lastState);
+              }
+              // Deaths from other players: their death effect, and Death Link.
+              while (pendingDeaths.length) {
+                const death = pendingDeaths.shift();
+                if (death.level !== local.level || now - death.at > 2000) continue;
+                const visual = visuals.get(death.id);
+                if (visual && mod.settings.deathEffects && !visual.dead) {
+                  visual.dead = true;
+                  call.invoke("PlayerObject::playerDestroyed", [visual.player, 0]);
+                }
+                // With teams, Death Link only affects teammates.
+                const me = playerInfo(net.myId),
+                  them = playerInfo(death.id),
+                  sameTeam = !net.room.settings.teams || !me || !them || me.team === them.team;
+                const modeKill = window.GlobedModes && window.GlobedModes.killsOnDeath(death);
+                if (((net.room.settings.deathlink && sameTeam) || modeKill) && death.real) {
+                  const p1 = mem.ptr(layer + OFF.player1);
+                  if (!mem.u8(p1 + OFF.isDead)) {
+                    local.killingFromLink = true;
+                    try {
+                      call.invoke("PlayLayer::destroyPlayer", [layer, p1, 0]);
+                    } finally {
+                      local.killingFromLink = false;
+                    }
                   }
                 }
               }
-            }
-            updateVisuals(call);
+              updateVisuals(call);
+            });
           });
           // While you're paused the level doesn't update, but other players
           // keep playing: keep moving them.
@@ -13674,40 +13718,41 @@
                 replay.inputIndex++;
               }
             }
-            call.callOriginal();
-            if (!state.key) {
-              const level = mem.ptr(layer + OFF.level);
-              state.key = level ? "ap:" + mem.cString(call.invoke("GJGameLevel::getCoinKey", [level, 1]).value).replace(/_1$/, "") : "";
-              if (!state.key) return;
-              const key = state.key;
-              loadLevel(key).then((saved) => {
-                if (state.key !== key) return;
-                const old = (saved || []).map((a) => ({ frames: new Float32Array(a.frames), n: a.n, died: a.died, done: a.done, at: a.at, pct: a.pct || 0, inputs: a.inputs || null }));
-                state.attempts = old.concat(state.attempts);
-                state.loaded = true;
-              });
-              if (!state.current && !replay.active && mod.settings.record && !mem.u8(layer + OFF.platformer)) state.current = newAttempt();
-            }
-            const t = mem.f64(layer + OFF.attemptTime);
-            if (t > before) replay.lastDt = Math.min(0.1, t - before);
-            if (!replay.active) record(call, layer, t);
-            if (opacityDirty) {
-              opacityDirty = false;
-              const ui = loader.cocos(call);
-              for (const ghost of state.ghosts) if (!ghost.dead) ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, opacity()]);
-            }
-            if (replay.active || state.ghosts.length) playGhosts(call, t);
-            // The best run died here: so does the replay (then it loops).
-            const best = replay.best;
-            if (replay.active && best && best.died && !replay.killed && t >= best.frames[(best.n - 1) * STRIDE]) {
-              replay.killed = true;
-              replay.allowDeath = true;
-              try {
-                call.invoke("PlayLayer::destroyPlayer", [layer, mem.ptr(layer + OFF.player1), 0]);
-              } finally {
-                replay.allowDeath = false;
+            call.after((call) => {
+              if (!state.key) {
+                const level = mem.ptr(layer + OFF.level);
+                state.key = level ? "ap:" + mem.cString(call.invoke("GJGameLevel::getCoinKey", [level, 1]).value).replace(/_1$/, "") : "";
+                if (!state.key) return;
+                const key = state.key;
+                loadLevel(key).then((saved) => {
+                  if (state.key !== key) return;
+                  const old = (saved || []).map((a) => ({ frames: new Float32Array(a.frames), n: a.n, died: a.died, done: a.done, at: a.at, pct: a.pct || 0, inputs: a.inputs || null }));
+                  state.attempts = old.concat(state.attempts);
+                  state.loaded = true;
+                });
+                if (!state.current && !replay.active && mod.settings.record && !mem.u8(layer + OFF.platformer)) state.current = newAttempt();
               }
-            }
+              const t = mem.f64(layer + OFF.attemptTime);
+              if (t > before) replay.lastDt = Math.min(0.1, t - before);
+              if (!replay.active) record(call, layer, t);
+              if (opacityDirty) {
+                opacityDirty = false;
+                const ui = loader.cocos(call);
+                for (const ghost of state.ghosts) if (!ghost.dead) ui.inv("PlayerObject::setOpacity", [ghost.player + RGBA, opacity()]);
+              }
+              if (replay.active || state.ghosts.length) playGhosts(call, t);
+              // The best run died here: so does the replay (then it loops).
+              const best = replay.best;
+              if (replay.active && best && best.died && !replay.killed && t >= best.frames[(best.n - 1) * STRIDE]) {
+                replay.killed = true;
+                replay.allowDeath = true;
+                try {
+                  call.invoke("PlayLayer::destroyPlayer", [layer, mem.ptr(layer + OFF.player1), 0]);
+                } finally {
+                  replay.allowDeath = false;
+                }
+              }
+            });
           });
         },
         onToggle: (mod) => {
@@ -16341,8 +16386,9 @@
         mod.hook("GJBaseGameLayer::update", (call) => {
           const layer = call.arg(0);
           if (layer !== G().levelLayer()) return;
-          call.callOriginal();
-          sleepless(() => frame(call, layer));
+          call.after((call) => {
+            sleepless(() => frame(call, layer));
+          });
         });
       }
 
@@ -23716,7 +23762,6 @@
               ui.inv("FMODAudioEngine::playEffectAdvanced", [engine, ui.gdString(soundPath()), { f32: 1 }, { f32: 0 }, { f32: 1 }, { f32: pitch() }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, { f32: 0 }, 0]);
             }
           }
-          call.callOriginal();
         });
       });
     })();
@@ -26639,6 +26684,15 @@
         loadingProgressFrame = 0;
       }
       label.textContent = "No se pudo iniciar Geometry Dash. Revisa la consola para ver los detalles.";
+      // The game stopped after it was running: say so instead of leaving a
+      // frozen black screen, and offer a reload (your save is kept).
+      if (window.__gdGameStarted) {
+        label.style.pointerEvents = "auto";
+        label.style.cursor = "pointer";
+        label.style.background = "rgba(0,0,0,.85)";
+        label.textContent = "Geometry Dash crashed (" + String((startupErr && startupErr.message) || startupErr).slice(0, 120) + "). Click here to reload.";
+        label.onclick = () => window.__gdReload();
+      }
     }
     let loadingProgressTarget = 0,
       loadingProgressDisplayed = 0,
@@ -27832,7 +27886,7 @@
       });
     })();
     </script>
-      <div id="gd-page-version" style="position:fixed;left:4px;bottom:2px;z-index:2147483647;font:10px/1.2 monospace;color:#fff;opacity:.45;text-shadow:0 0 2px #000;pointer-events:none;user-select:none">build 12-15.2</div>
-    <script>console.log("[gd] page build 12-15.2");</script>
+      <div id="gd-page-version" style="position:fixed;left:4px;bottom:2px;z-index:2147483647;font:10px/1.2 monospace;color:#fff;opacity:.45;text-shadow:0 0 2px #000;pointer-events:none;user-select:none">build 12-15.3</div>
+    <script>console.log("[gd] page build 12-15.3");</script>
 </body>
 </html>
