@@ -1811,10 +1811,6 @@
           }
           WebAssembly.instantiate(bytes, imports)
             .then(({ instance: inst, module }) => {
-              // The 120 MB of wasm bytes aren't needed once compiled.
-              bytes = null;
-              Module.wasmBinary = null;
-              if (Module.__gdDropWasmBinary) Module.__gdDropWasmBinary();
               instance = inst;
               table = inst.exports.__indirect_function_table;
               memory = inst.exports.memory;
@@ -24323,15 +24319,6 @@
         frame.style.height = height + "px";
       }
       window.addEventListener("resize", resizeGameCanvas);
-      // If the browser takes the game's graphics away (it does that when it
-      // is short of memory), the game can't draw again: save and reload
-      // instead of freezing.
-      document.getElementById("canvas").addEventListener("webglcontextlost", (event) => {
-        event.preventDefault();
-        console.warn("[gd] graphics context lost; saving and reloading");
-        if (window.__gdReload) window.__gdReload();
-        else setTimeout(() => location.reload(), 1000);
-      });
       document.addEventListener("fullscreenchange", resizeGameCanvas);
       document.addEventListener("webkitfullscreenchange", resizeGameCanvas);
       resizeGameCanvas();
@@ -25742,7 +25729,6 @@
         "https://raw.githubusercontent.com/Ale7208/geometry-dash-wasm/" + GD_ASSET_COMMIT + "/",
       ];
     window.GDAssets = (function () {
-      let dataPlan = null;
       const STALL_MS = 30000,
         MAX_JOBS = 2;
       let manifestPromise = null,
@@ -25908,34 +25894,14 @@
       }
       async function data(expectedSize) {
         const m = await manifest();
-        const plan = dataPlan;
-        if (m.data.size !== (plan ? plan.originalSize : expectedSize)) throw new Error("Game files belong to different builds");
-        const out = new Uint8Array(plan ? plan.size : expectedSize),
+        if (m.data.size !== expectedSize) throw new Error("Game files belong to different builds");
+        const out = new Uint8Array(expectedSize),
           chunks = m.data.chunks.slice();
-        // With a plan, only the kept byte ranges are copied, packed together.
-        function place(bytes, offset) {
-          if (!plan) return out.set(bytes, offset);
-          const end = offset + bytes.length,
-            ranges = plan.ranges;
-          let lo = 0,
-            hi = ranges.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >> 1;
-            if (ranges[mid][1] <= offset) lo = mid + 1;
-            else hi = mid;
-          }
-          for (let i = lo; i < ranges.length && ranges[i][0] < end; i++) {
-            const [from, to, target] = ranges[i],
-              a = Math.max(from, offset),
-              b = Math.min(to, end);
-            if (a < b) out.set(bytes.subarray(a - offset, b - offset), target + (a - from));
-          }
-        }
         async function worker() {
           while (chunks.length) {
             const chunk = chunks.shift(),
               bytes = await gzipFile(chunk, "data");
-            place(bytes, chunk.offset);
+            out.set(bytes, chunk.offset);
             progress.data += bytes.length;
             report("data", progress.data);
           }
@@ -25945,10 +25911,6 @@
       }
       return {
         manifest,
-        // { originalSize, size, ranges: [[from, to, target]] } sorted by from.
-        setDataPlan(plan) {
-          dataPlan = plan;
-        },
         onProgress: (listener) => listeners.add(listener),
         loadData(url, size) {
           if (!pending[url]) {
@@ -25975,54 +25937,6 @@
         },
       };
     })();
-    // Rewrites the glue's file list so -uhd files share their -hd file's
-    // bytes; returns the new glue and the byte ranges to keep.
-    function packGameFiles(glue, originalSize) {
-      const call = glue.indexOf("loadPackage({");
-      if (call < 0) return null;
-      const start = call + "loadPackage(".length;
-      let depth = 0,
-        end = -1,
-        quote = false;
-      for (let i = start; i < glue.length; i++) {
-        const c = glue[i];
-        if (quote) {
-          if (c === "\\") i++;
-          else if (c === '"') quote = false;
-        } else if (c === '"') quote = true;
-        else if (c === "{") depth++;
-        else if (c === "}" && --depth === 0) {
-          end = i + 1;
-          break;
-        }
-      }
-      if (end < 0) return null;
-      const meta = JSON.parse(glue.slice(start, end));
-      if (meta.remote_package_size !== originalSize) return null;
-      const byName = new Map(meta.files.map((f) => [f.filename, f]));
-      const shared = new Map();
-      for (const f of meta.files) {
-        const hd = /-uhd\./.test(f.filename) && byName.get(f.filename.replace(/-uhd\./, "-hd."));
-        if (hd) shared.set(f, hd);
-      }
-      const kept = meta.files.filter((f) => !shared.has(f)).sort((a, b) => a.start - b.start),
-        ranges = [],
-        moved = new Map();
-      let size = 0;
-      for (const f of kept) {
-        const length = f.end - f.start;
-        ranges.push([f.start, f.end, size]);
-        moved.set(f, [size, size + length]);
-        size += length;
-      }
-      for (const f of meta.files) {
-        const [a, b] = moved.get(shared.get(f) || f);
-        f.start = a;
-        f.end = b;
-      }
-      meta.remote_package_size = size;
-      return { glue: glue.slice(0, start) + JSON.stringify(meta) + glue.slice(end), plan: { originalSize, size, ranges } };
-    }
     async function startGame() {
       if (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function") {
         throw new Error("This browser has no WebAssembly JSPI support; update Chrome or Edge.");
@@ -26100,28 +26014,11 @@
         GDAssets.onProgress((p) =>
           setLoadingProgress(((p.wasmNow || 0) + (p.dataNow || 0) + (p.loaderNow || 0)) / totalBytes * 95),
         );
-        const wasmPromise = GDAssets.wasmBytes();
-        glueScript = await GDAssets.loaderText();
-        // Memory: below 1920x1080 (devices with 4 GB of RAM or less, or
-        // ?quality=low) the game uses its -hd images, never the -uhd (4K)
-        // ones, which are 120 MB of the game files kept in memory. Then each
-        // -uhd file points at its -hd version and its own bytes aren't kept.
-        let dataSize = manifest.data.size;
-        // Off by default: some backgrounds (e.g. the castle in Sakupen
-        // Circles) still load -uhd files and went black. Opt in with ?pack=1.
-        if (/[?&]pack=1\b/.test(location.search) && document.getElementById("canvas").width < 1920) {
-          try {
-            const packed = packGameFiles(glueScript, manifest.data.size);
-            if (packed) {
-              glueScript = packed.glue;
-              dataSize = packed.plan.size;
-              GDAssets.setDataPlan(packed.plan);
-            }
-          } catch (packError) {
-            console.warn("[memory] keeping every game file", packError);
-          }
-        }
-        [wasmBinary, dataPackage] = await Promise.all([wasmPromise, GDAssets.loadData("gd_web.data", dataSize)]);
+        [wasmBinary, dataPackage, glueScript] = await Promise.all([
+          GDAssets.wasmBytes(),
+          GDAssets.loadData("gd_web.data", manifest.data.size),
+          GDAssets.loaderText(),
+        ]);
       } catch (downloadError) {
         console.error(downloadError);
         await handleInitialDownloadFailure();
@@ -26129,19 +26026,11 @@
       }
       setLoadingProgress(96);
       Module.wasmBinary = wasmBinary;
-      wasmBinary = null;
       GDModLoader.attach(Module);
       Module.getPreloadedPackage = () => dataPackage;
       const scriptEl = document.createElement("script");
       let patchedGlue = glueScript;
       const gluePatches = [
-        {
-          // Memory: let the glue drop its copy of the wasm bytes once the
-          // game is compiled (the mod loader calls Module.__gdDropWasmBinary).
-          name: "Free wasm bytes",
-          find: `if (Module["wasmBinary"]) wasmBinary = Module["wasmBinary"];`,
-          replace: `if (Module["wasmBinary"]) wasmBinary = Module["wasmBinary"]; Module.__gdDropWasmBinary = () => { wasmBinary = undefined; };`,
-        },
         {
           // A seek after the channel stopped forgot the channel's volume.
           name: "Audio restart fix",
